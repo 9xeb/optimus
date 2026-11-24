@@ -9,6 +9,7 @@ import uvicorn
 
 from src.optimus import Optimus
 from src.log import log_error, log_internal_event
+from src.utils import Task
 
 parser = argparse.ArgumentParser(
     prog="optimus",
@@ -59,15 +60,55 @@ async def run_task(name: str):
     else:
         # log_internal_event(f"Triggering Optimus")
         optimus.state.job = asyncio.create_task(optimus.reap(name))
+@app.post("/pause")
+async def pause():
+    if optimus.state.job is not None and not optimus.state.job.done():
+        optimus.state.paused = True
+    else:
+        raise HTTPException(status_code=409, detail="Nothing to pause.")
+@app.post("/resume")
+async def resume():
+    if optimus.state.job is None or optimus.state.job.done():
+        raise HTTPException(status_code=409, detail="Nothing to resume.")
+    else:
+        optimus.state.paused = False
+        optimus.state.control_event.set()   # signal any waiting coroutines 
+@app.post("/cancel")
+async def cancel_tasks():
+    """Stop the currently running job"""
+    if optimus.state.job is None or optimus.state.job.done():
+        raise HTTPException(status_code=404, detail="Optimus is idle.")
+    else:
+        await optimus.stop()
+        # optimus.state.job.cancel()
+        # # Let it observe CancelledError and run its own cleanup
+        # await asyncio.gather(optimus.state.job, return_exceptions=True)
+        # optimus.state.job = None
+        # # Clean up after cancellation
+        # log_internal_event("[BACKEND] Cleaning up after client cancellation.")
+        # optimus.state.situation = {}
+        # optimus.state.tokens = asyncio.Queue()
+        # for title,task in optimus.state.tasks.items():
+        #     if task.get("state") == "awake":
+        #         task["state"] = "sleeping"
 
 @app.put("/tasks")
 async def update_task(task: TaskPayload):
     """Override dependencies and tip for a task"""
     result = optimus.graft(task=task.task, deps=task.dependencies)
-    if task.tip:
-        optimus.grow(task=task.task, new_examples=[task.tip])
     if result is not None:
         raise HTTPException(status_code=404, detail=result)
+    if task.tip:
+        log_error(f"[BACKEND] Ingesting user tips.")
+        # Regenerate temporary task to satisfy grow
+        temp_task = Task(
+            title=task.task,
+            # Grab existing specs from historical memory
+            task=optimus.state.tasks[task.task]["kind"],
+            kind=optimus.state.tasks[task.task]["kind"],
+            ttl=optimus.state.tasks[task.task]["ttl"]
+        )
+        optimus.grow(task=temp_task, new_examples=[task.tip])
 
 @app.delete("/tasks/{name}")
 async def delete_task(name: str):
@@ -107,30 +148,13 @@ async def stream_tokens():
             else:
                 break
 
-@app.post("/tasks/cancel")
-async def cancel_tasks():
-    """Stop the currently running job"""
-    if optimus.state.job is None or optimus.state.job.done():
-        raise HTTPException(status_code=404, detail="Optimus is idle.")
-    else:
-        await optimus.stop()
-        # optimus.state.job.cancel()
-        # # Let it observe CancelledError and run its own cleanup
-        # await asyncio.gather(optimus.state.job, return_exceptions=True)
-        # optimus.state.job = None
-        # # Clean up after cancellation
-        # log_internal_event("[BACKEND] Cleaning up after client cancellation.")
-        # optimus.state.situation = {}
-        # optimus.state.tokens = asyncio.Queue()
-        # for title,task in optimus.state.tasks.items():
-        #     if task.get("state") == "awake":
-        #         task["state"] = "sleeping"
 
 @app.get("/tasks")
 async def tasks_page():
     """Get tasks network"""
     return {
         "tasks": optimus.state.tasks,
+        "paused": optimus.state.paused,
         "situation": optimus.state.situation,
         "error": optimus.state.error,
         "metrics": optimus.state.metrics
@@ -144,19 +168,19 @@ async def review_situation(review: dict):
         ["task-proposal", "tool-approval", "question", "review"]
     ):
         optimus.state.resolution = review.get("review")
-        optimus.state.event.set()
+        optimus.state.situation_event.set()
     else:
         # If there are no pending situation, review trigger an instruction update and a task restart
         # This is called steering
         log_internal_event(f"[BACKEND] No pending situations, steering agents with: [{review.get('review')}].")
-        root_task = optimus.state.parent.title
         # 1. Stop current job
-        await cancel_tasks()
+        # await cancel_tasks()
         # await optimus.stop()
-        # 2. Refine root task
-        optimus.grow(task=root_task, new_examples=[review.get("review")])
+        # 2. Refine parent task and current task
+        optimus.grow(task=optimus.state.parent, new_examples=[review.get("review")])
+        optimus.grow(task=optimus.state.current, new_examples=[review.get("review")])
         # 3. Re-run task
-        return await run_task(name=root_task)
+        # return await run_task(name=root_task)
         # optimus.state.tasks[optimus.state.parent.title]["tips"] += [
         #     review.get("review")
         # ]
