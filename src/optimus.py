@@ -24,7 +24,7 @@ class Optimus():
     Adds an interface to RCS module.
     Support env vars for connecting to OpenAI compatible APIs, Mlflow and a single MCP server.
     """
-    def __init__(self, filepath: str = None, approval: bool = False):
+    def __init__(self, filepath: str = None, approval: bool = False, context_segmentation: bool = False):
         lm = dspy.LM(
             os.environ["OPENAI_API_MODEL"],
             api_base=os.environ["OPENAI_API_BASE"],
@@ -77,7 +77,7 @@ class Optimus():
             trajectory=[],            # The current execution trajectory, as a list of action strings
             job=None,                 # Backend ensures consistency against incoming requests
             error=None,               # Frontend displays this in case of problems
-            metrics=Metrics(),        # RCS metrics (token usage and tokens per second)
+            metrics=Metrics(),        # RCS metrics (actions per minute)
             # sim=[]                    # Experimental self-evolving memory of problems and actions taken to solve them
             paused=False               # Pause button
         )
@@ -92,6 +92,7 @@ class Optimus():
                 # log_internal_event(f"[Optimus] Known Examples: {json.dumps(self.state.qna, indent=4)}")
 
         self.approval = approval
+        self.context_segmentation = context_segmentation
 
     async def reap(self, task: str):
         """
@@ -137,7 +138,8 @@ class Optimus():
                             state=self.state,
                             # # # # tools=dynamic_tools,
                             tools=mcp_tools,
-                            info={}
+                            info={},
+                            context_segmentation=self.context_segmentation
                         )
 
                         # Starts the async RCS task
@@ -159,41 +161,15 @@ class Optimus():
             raise e
 
     # def grow(self, task: str, new_examples: list):
-    def grow(self, task: Task, new_examples: list = None):
+    async def grow(self, task: Task, new_examples: list = None):
         """Refine the given task's instructions using the available examples"""
         if new_examples is None:
             new_examples = []
         if self.state.tasks.get(task.title):
             self.state.tasks[task.title]["dataset"] += new_examples
-            self_learn(state=self.state, tasks=[task])
-
-            # merge = dspy.ChainOfThought("old_task, updates -> updated_task")
-            # merging = merge(old_task=task.task, updates=self.state.tasks[task.title]["dataset"])
-            # task.task = merging.updated_task
-
-            # self.state.tasks[task.title]["old_task"] = self.state.tasks[task.title]["task"]
-            # self.state.tasks[task.title]["task"] = merging.updated_task
-            # task.task = merging.updated_task
+            await self_learn(state=self.state, tasks=[task])
 
             log_internal_event(f"[Optimus] Updated task: [{task.title}]")
-        # if task.title not in list(self.state.tasks.keys()):
-        #     log_internal_event(f"[OPTIMUS] Unable to refine non-existing task [{task.title}]")
-        #     return f"Task [{task.title}] does not exist."
-
-        # if len(new_examples) > 0:
-        #     # self.state.tasks[task.title]["state"] = "consolidating"
-        #     self.state.tasks[task.title]["dataset"] += new_examples
-        #     log_internal_event(f"[OPTIMUS] Refining [{task.title}] with {json.dumps(self.state.tasks[task.title]["dataset"], indent=4)}.")
-        #     merge = dspy.ChainOfThought("old_task, updates -> updated_task")
-        #     merging = merge(old_task=task.title, updates=self.build_examples(task.title))
-        #     log_internal_event(f"[OPTIMUS] Refined [{task.title}] is now [{merging.updated_task}]")
-
-        #     self.state.tasks[task.title]["task"] = merging.updated_task      # override historical task's prompt
-        #     task.task = merging.updated_task                                 # override live task's prompt
-        #     # self.state.tasks[task.title]["state"] = "sleeping"
-        # else:
-        #     log_internal_event(f"[OPTIMUS] Nothing to grow for [{task.title}]")
-        # # self.state.tasks[task]["dataset"] = [] # consume examples
 
 
     def prune(self, task: str):

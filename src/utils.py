@@ -33,7 +33,7 @@ class ToolCall:
     # change: bool = field(metadata={"description": "True if the call makes a potentially breaking change. False otherwise."})
     risky: bool = field(metadata={"description": "True if the call is potentially destructive. False otherwise."})
     name: str = field(metadata={"description": "Name of the tool to call."})
-    args: dict = field(metadata={"description": "Arguments of the tool call"})
+    args: dict = field(default_factory=dict, metadata={"description": "Arguments of the tool call"})
     # readonly: bool = field(metadata={"description": "True if the call is a read only operation. False otherwise."})
     # affects_user: bool = field(metadata={"description": "True if the call makes changes to the property of the user. False otherwise."})
     # requires_approval: bool = field(metadata={"description": "True if the user should approve this call first. False otherwise."})
@@ -59,9 +59,9 @@ class Problem:
 @dataclass
 class Metrics:
     """Model metrics"""
-    last_action_time: float = None
+    last_action_time: float = time.time()
     actions: int = 0        # total amount of actions taken
-    time: float = 0         # total elapsed time between actions
+    elapsed_time: float = 0         # total elapsed time between actions
     apm: float = 0
     # prompt_tokens: int = 0
     # completion_tokens: int = 0
@@ -129,17 +129,19 @@ def update_action_metrics(state: State, action_count: int):
     log_internal_event(f"[OPTIMUS] Updating action metrics: {action_count} actions.")
     # Update action metrics
     state.metrics.actions += action_count
-    # state.metrics.time += time.time() - state.metrics.last_action_time
-    if state.metrics.last_action_time is not None:
-        # avg between current apm and new apm
-        # state.metrics.apm = (
-        #     state.metrics.apm + (
-        #        action_count / (time.time() - state.metrics.last_action_time)
-        #     )
-        # ) / 2.0
-        # state.metrics.apm = state.metrics.actions / state.metrics.time
-        state.metrics.apm = float(action_count) / ((time.time() - state.metrics.last_action_time) / 60.0)
-    state.metrics.last_action_time = time.time() / 60.0
+    state.metrics.elapsed_time += (time.time() - state.metrics.last_action_time)
+    state.metrics.apm = (state.metrics.actions / state.metrics.elapsed_time) * 60
+    # # state.metrics.time += time.time() - state.metrics.last_action_time
+    # if state.metrics.last_action_time is not None:
+    #     latest_apm = float(action_count) / (time.time() - state.metrics.last_action_time) * 60
+    #     log_internal_event(f"[OPTIMUS] Latest apm is {latest_apm}")
+    #     if state.metrics.apm == 0:
+    #         state.metrics.apm = latest_apm
+    #     else:
+    #         # avg between current apm and new apm
+    #         state.metrics.apm = (state.metrics.apm + latest_apm) / 2.0
+    # state.metrics.last_action_time = time.time()
+    log_internal_event(f"[OPTIMUS] Average apm is {state.metrics.apm}")
 
 
 def prettify_chunk(chunk: dspy.streaming.StreamResponse):
@@ -224,16 +226,17 @@ def require_approval(state: State, tool: dspy.Tool, goal: str):
         state.situation_event.clear()
         if not state.resolution:    # No feedback from user = approved
             # state.trajectory += [state.goal]
-            state.tasks[state.parent.title]["trajectory"] += [goal]
+            # if state.parent.title != state.current.title:
+            #     state.tasks[state.parent.title]["trajectory"] += [goal]
             state.tasks[state.current.title]["trajectory"] += [goal]
             return await tool.acall(**kwargs)
         else:
             log_error(f"Tool '{tool.name}' call denied: {kwargs}. Reason: {state.resolution}")
             # return f"Tool call denied by user. Reason: {state.resolution}"
-            return False
+            return f"Tool '{tool.name}' call denied: {kwargs}. Reason: {state.resolution}"
     return wrapped
 
-def self_learn(state: State, tasks: list[Task]):
+async def self_learn(state: State, tasks: list[Task]):
     """Run a self-learning iteration on the given tasks, sharing the dataset"""
     original_states = {}
     try:
@@ -242,22 +245,31 @@ def self_learn(state: State, tasks: list[Task]):
         dataset = []
         for task in tasks:
             dataset += state.tasks[task.title]["dataset"]
+            # state.tasks[task.title]["dataset"] = []     # consume lessons in dataset
+            # log_internal_event(f"[RECURSE] Original state of [{task.title}] is [{state.tasks[task.title]["state"]}]")
             original_states[task.title] = state.tasks[task.title]["state"]  # remember original state
             state.tasks[task.title]["state"] = "learning"                   # flag task as learning
         dataset = list(set(dataset))
-        for task in tasks:
-            log_internal_event(f"[RECURSE] Updating task [{task.title}] with dataset {json.dumps(dataset, indent=4)}")
-            merge = dspy.ChainOfThought("old_task, updates: list -> updated_task")
-            merging = merge(
-                old_task=task.task,
-                # knowledge is propagated from parent
-                updates=dataset
-            )
-            task.task = merging.updated_task
-            state.tasks[task.title]["old_task"] = state.tasks[task.title]["task"]
-            state.tasks[task.title]["task"] = merging.updated_task
-            task.task = merging.updated_task
+
+        if len(dataset) > 0:
+            for task in tasks:
+                log_internal_event(f"[RECURSE] Updating task [{task.title}] with dataset {json.dumps(dataset, indent=4)}")
+                # merge = dspy.ChainOfThought("old_task, updates: list, focus -> updated_task")
+                merge = dspy.ChainOfThought("old_task, updates: list-> updated_task")
+                # TODO: work on this because it's not really that good for longer use
+                merging = await merge.acall(
+                    # old_task=task.task,
+                    old_task=task.title,        # always refer to original task
+                    # knowledge is propagated from parent
+                    updates=dataset,
+                    # focus=task.title        # keep focus on original task
+                )
+                task.task = merging.updated_task
+                state.tasks[task.title]["old_task"] = state.tasks[task.title]["task"]
+                state.tasks[task.title]["task"] = merging.updated_task
+                task.task = merging.updated_task
     finally:
         # restore original states
         for task in tasks:
+            # log_internal_event(f"[RECURSE] Restoring {original_states[task.title]} state for [{task.title}]")
             state.tasks[task.title]["state"] = original_states[task.title]

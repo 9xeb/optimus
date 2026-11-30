@@ -20,35 +20,65 @@ class OAgent(dspy.Module):
         self.discovery = discovery
         self.tools = tools
         self.metatools = [
-            # dspy.Tool(self.list_tools),
+            # dspy.Tool(self.clear_knowledge),
             dspy.Tool(self.describe_tools),
-            # dspy.Tool(self.run_tools),
             dspy.Tool(self.finish)
         ] if discovery else [dspy.Tool(self.finish)]
-        # ] if discovery else self.tools + [dspy.Tool(self.finish)]
         self.discovered_tools = []
-        self.previous_tool_calls = []
+        self.previous_tool_calls = None
         self.dataset = []
 
-        self.action_signature = dspy.Signature(
-            # "memories, available_tools, previous_tool_calls, task -> next_tool_call: ToolCall",
-            "knowledge: dict, task -> reasoning: str, next_tool_calls: list[ToolCall]",
-            # "knowledge: dict, task -> next_tool_call: ToolCall",
-            custom_types={"ToolCall": ToolCall},
-            instructions=f"Perform the task, chaining the available tools."
-        )
+        class ActionSignature(dspy.Signature):
+            """Perform the task, chaining the available tools."""
+            knowledge: dict = dspy.InputField()
+            trajectory: dspy.History = dspy.InputField()
+            task: str = dspy.InputField()
+            reasoning: dspy.Reasoning = dspy.OutputField()
+            next_tool_calls: list[ToolCall] = dspy.OutputField(default_factory=list)
+
+        self.action_signature = ActionSignature
+        # self.action_signature = dspy.Signature(
+        #     # "memories, available_tools, previous_tool_calls, task -> next_tool_call: ToolCall",
+        #     "knowledge: dict, task -> reasoning: str, next_tool_calls: list[ToolCall] = []",
+        #     # "knowledge: dict, task -> next_tool_call: ToolCall",
+        #     custom_types={"ToolCall": ToolCall},
+        #     instructions=f"Perform the task, chaining the available tools."
+        # )
         self.act = dspy.Predict(self.action_signature)
 
     async def aforward(self, task: Task, info: list, **kwargs):
         """Agent loop"""
         self.discovered_tools = []    # clear list of discovered tools
-        # output = dspy.Prediction(final_answer="")
+        self.previous_tool_calls = dspy.History(messages=[])
+        tool_count = 0
+
+        # Present previous agent outputs as tool calls
+        tool_calls = []
+        tool_call_results = []
+        for item in info:
+            tool_calls += [
+                {"id": str(tool_count)} | item
+            ]
+            tool_call_results += [
+                {"call_id": str(tool_count)} | item
+            ]
+            self.previous_tool_calls.messages.append(
+                {
+                    "tool_calls": {
+                        "tool_calls": tool_calls,
+                        "tool_call_results": tool_call_results
+                    }
+                }
+            )
+
         while True:
-            # log_internal_event(f"[OAgent] {json.dumps(info + self.previous_tool_calls)}")
-            # log_internal_event(f"[OAgent] {self.previous_tool_calls}")
-            log_internal_event(f"[OAgent] Trajectory size is {len(self.previous_tool_calls)}")
+            # Reset tool call buffers
+            tool_calls = []
+            tool_call_results = []
+
+            log_internal_event(f"[OAgent] Trajectory size is {len(info + self.previous_tool_calls.messages)}")
             # Choose one tool
-            log_internal_event(f"[OAgent] Choosing a tool among {[tool.name for tool in self.metatools + self.tools]}")
+            log_internal_event(f"[OAgent] Choosing tools among {[tool.name for tool in self.metatools + self.tools]}")
             current_task = task.task
             if self.discovery:
                 # display meta tools and discoverable tools
@@ -77,8 +107,9 @@ class OAgent(dspy.Module):
             action = await self.act.acall(
                 knowledge=knowledge | {
                     "suggestions": task.task,   # this is a canvas that the LLM controls, optimized on self-learned lessons and user tips
-                    "current_trajectory": info + self.previous_tool_calls
+                    # "current_trajectory": info + self.previous_tool_calls
                 },
+                trajectory=self.previous_tool_calls,
                 # reference task object, so any change between steps is caught
                 task=task.title,                # this never changes, anchors the problem even after repeated self-learning steps
                 # task=task.task  # reference task object, so any change between steps is caught
@@ -91,24 +122,21 @@ class OAgent(dspy.Module):
                 log_internal_event(f"[OAgent] Task changed: [{task.task}]")
                 continue    # skip and let observe new task
 
-            if len(action.next_tool_calls) == 0:
-                # If no tools were called, record reasoning and suggest the `finish` tool
-                self.previous_tool_calls += [
-                    {"reasoning": action.reasoning, "output": "You must use the `finish` tool to confirm your answer."}
-                ]
-                continue
             for call in action.next_tool_calls:
                 try:
                     # Find matching tool
                     tool_output = None
+                    tool_error = False
                     for tool in self.metatools + self.tools:
                         if tool.name == call.name:
                             # call the tool if found
                             try:
-                                log_internal_event(f"[OAgent] Calling tool [{call.name}] (risky: {call.risky})")
+                                tool_count += 1
+                                log_internal_event(f"[OAgent] Calling tool [{call.name}] (risky: {call.risky}) (count: {tool_count})")
                                 if not call.risky:
                                     tool_output = await tool.acall(**call.args)
-                                    self.state.tasks[self.state.parent.title]["trajectory"] += [call.goal]
+                                    # if self.state.parent.title != self.state.current.title:
+                                    #     self.state.tasks[self.state.parent.title]["trajectory"] += [call.goal]
                                     self.state.tasks[self.state.current.title]["trajectory"] += [call.goal]
                                 else:
                                     gated_tool = dspy.Tool(
@@ -122,65 +150,140 @@ class OAgent(dspy.Module):
                             except* Exception as eg:
                                 log_error(f"[OAgent] Tool error: {eg.exceptions}")
                                 tool_output = str(eg)
+                                tool_error = True
                     if tool_output is None:
                         log_error(f"[OAgent] Tool [{call.name}] not found, letting agent observe the mistake.")
                         tool_output = f"Tool `{call.name}` does not exist."
-                    self.previous_tool_calls += [
-                        (
-                            {"signature": await self.describe_tools(call.name)}
-                            if call.name not in self.discovered_tools
-                            else {}
-                        ) |
-                        asdict(call) |
-                        {"output": tool_output}
+
+                    # Update separate tool_calls and tool_call_results to adhere to native tool calling formats
+                    tool_calls += [
+                        {"id": str(tool_count)} |
+                        # (
+                        #     {"signature": await self.describe_tools(call.name)}
+                        #     if call.name not in self.discovered_tools
+                        #     else {}
+                        # ) |
+                        asdict(call)
                     ]
+                    tool_call_results += [
+                        {"call_id": str(tool_count)} | {"name": call.name, "value": tool_output, "is_error": False}
+                    ]
+                    # self.previous_tool_calls.messages.append(
+                    #     # {"id": len(self.previous_tool_calls)+1} |
+                    #     (
+                    #         {"signature": await self.describe_tools(call.name)}
+                    #         if call.name not in self.discovered_tools
+                    #         else {}
+                    #     ) |
+                    #     asdict(call) |
+                    #     {"output": tool_output}
+                    # )
                     self.discovered_tools += [call.name]
                     # Catch signal that ends agent loop
-                    if call.name == "finish":
+                    if call.name == "finish" and not tool_error:
                         # tool_output of finish tool is the answer
-                        output = dspy.Prediction(final_answer=tool_output, dataset=self.dataset)
+                        output = dspy.Prediction(
+                            final_answer=tool_output["final_answer"],
+                            dataset=self.dataset,
+                            failure=tool_output["failure"]
+                        )
                         return output
+                    else:
+                        log_internal_event(f"[OAgent] Caught tool output: {tool_output[:50]} ... (more output)")
                 except AdapterParseError as e:
                     log_error(f"[OAgent] Error: {e.__cause__}")
                     # self.previous_tool_calls += [{"error": str(e.__cause__)}]
-                    self.previous_tool_calls += [
-                        (
-                            {"signature": await self.describe_tools(call.name)}
-                            if call.name not in self.discovered_tools
-                            else {}
-                        ) |
-                        asdict(call) |
-                        {"error": str(e.__cause__)}
+                    # self.previous_tool_calls.messages.append(
+                    #     # {"id": len(self.previous_tool_calls)+1} |
+                    #     (
+                    #         {"signature": await self.describe_tools(call.name)}
+                    #         if call.name not in self.discovered_tools
+                    #         else {}
+                    #     ) |
+                    #     asdict(call) |
+                    #     {"error": str(e.__cause__)}
+                    # )
+                    tool_calls += [
+                        {"id": str(tool_count)} |
+                        # (
+                        #     {"signature": await self.describe_tools(call.name)}
+                        #     if call.name not in self.discovered_tools
+                        #     else {}
+                        # ) |
+                        asdict(call)
                     ]
+                    tool_call_results += [
+                        {"call_id": str(tool_count)} | {"name": call.name, "value": str(e.__cause__), "is_error": True}
+                    ]
+
                     # Let LLM see call syntax mistakes
                     # e.__cause__     # which shape failed
                     # e.lm_response   # full raw response
                     # e.parsed_result #fields that DID parse
+
+            # If no tools were called, record reasoning and suggest the `finish` tool
+            if len(action.next_tool_calls) == 0:
+                # self.previous_tool_calls.messages.append(
+                #     # {"id": len(self.previous_tool_calls)+1} |
+                #     {"reasoning": action.reasoning, "output": "You must use the `finish` tool to confirm your answer."}
+                # )
+                tool_count += 1
+                tool_calls = [
+                    {"id": str(tool_count)} | {"name": "No tool call"}
+                ]
+                tool_call_results = [
+                    {"call_id": str(tool_count)} | {
+                        "name": "No tool call",
+                        "value": {
+                            # "reasoning": action.reasoning,
+                            "output": "You must use the `finish` tool to confirm your answer."
+                        },
+                        "is_error": True
+                    }
+                ]
+
+            # Update trajectory in standard dspy.History format (leverages native model chat templates that they were trained on)
+            self.previous_tool_calls.messages.append(
+                {
+                    "tool_calls": {
+                        "tool_calls": tool_calls,
+                        "tool_call_results": tool_call_results
+                    }
+                }
+            )
         # except Exception as e:
         #     log_error(f"[OAgent] Critical error: {e}")
-        output = dspy.Prediction(final_answer="", dataset=[])
+        output = dspy.Prediction(final_answer="", dataset=[], failure=True)
         return output
 
 
-    def finish(self, final_answer: str, lessons: list[str] = None):
+    # async def finish(self, final_answer: str, open_points: list, failure: bool):
+    async def finish(self, final_answer: str, failure: bool = False):
         """
         Call this when the task is complete.
 
         Args:
-            final_answer: the final answer to the task
-            lessons: transferable lessons, if any, to do better next time you are presented with this same task
+            final_answer: the final answer to the task.
+            failure: flag the answer as a failure to complete the task.
         """
+            # anomalies: list of anomalies, if any, happened during tool calls.
+            # tooltips: transferable lessons based on this experience, if any, to get fewer tool errors.
+            # tooltips: transferable lessons based on this experience, if any, to better use the available tools next time you are presented with similar tasks
+            # lessons: transferable lessons, if any, to do better next time you are presented with similar tasks
+            # lessons: a list of strings, containing any new thing that you learned about the environment.
         # Call this tool when you have exhausted all possible options to complete the task.
         # some tips to avoid repeating mistakes from in this run, in future iterations of this task.
-        if lessons is not None:
-            log_internal_event("[OAgent] Updating dataset")
-            self.dataset += lessons
-            log_internal_event("[OAgent] Dataset updated")
-        return final_answer
+        # if anomalies is not None:
+        #     log_internal_event("[OAgent] Updating dataset")
+        #     self.dataset += anomalies
+        #     # log_internal_event("[OAgent] Dataset updated")
+
+        return {"final_answer": final_answer, "failure": failure}
 
     async def describe_tools(self, names: list[str]):
         """Get full descriptions of the most promising discoverable_tools, by tool name."""
         update_action_metrics(state=self.state, action_count=1)
+        available_tool_names = [tool.name for tool in self.tools]
         matches = [
             {"name": tool.name, "desc": tool.desc, "args": tool.args}
             for tool in self.tools
@@ -189,7 +292,23 @@ class OAgent(dspy.Module):
         log_internal_event(f"[OAgent] Discovered tools: {names}")
         # await self.state.actions.put({"task": self.state.current.title, "data": "Describing tools..."})
         self.discovered_tools += names
-        return matches if len(matches) > 0 else f"No tools named: {names} found."
+        return matches if len(matches) > 0 else f"No tools named: {names} found. Descriptions are available for the following tool names: {[tool.name for tool in self.tools]}"
+
+    # async def clear_trajectory(self, ids: list[int]):
+    #     """
+    #     Signal all the items in the current trajectory that are distracting you or weighing you down.
+
+    #     Args:
+    #         ids: ID numbers of the pieces of trajectory to get rid of 
+    #     """
+    #     # Rebuild filtered trajectory
+    #     self.previous_tool_calls = [
+    #         piece
+    #         for piece in self.previous_tool_calls
+    #         if piece["id"] not in ids
+    #     ]
+    #     return f"Trajectory items with ids: {ids} removed."
+
 
     # async def list_tools(self):
     #     """Get the list of available tools."""
