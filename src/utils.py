@@ -16,6 +16,7 @@ class Task:
     kind: str = field(metadata={"description": "The kind of task."})
     # kind: str = field(metadata={"description": "The kind of task. Only kind 'simple' is allowed."})
     ttl: int = field(metadata={"description": "How long a report from this task should be considered valid, in minutes."})
+    # parallel: bool = field(default=False, metadata={"description": "True if the task can run in parallel with the rest."})
 
     # # # # # dependencies field allows the LLM to write coherent architectures
     # # # # dependencies: list[str] = field(metadata={"description": "Titles of previous tasks that this task would benefit from knowing about."})
@@ -23,6 +24,11 @@ class Task:
     # # # #     if self.dependencies is None:
     # # # #         self.dependencies = []
 
+class CompactTool(dspy.Tool):
+    def __str__(self):
+        params = ", ".join(self.args)
+        return f"{self.name}({params}) — see `describe_tools` for details."
+ 
 @dataclass
 class ToolCall:
     """Data structure containing a valid tool call"""
@@ -70,6 +76,7 @@ class Metrics:
 @dataclass
 class State:
     """The state of an Optimus instance"""
+    lm: dspy.LM     # For debugging
     filepath: str   # where to persist memory
     tasks: dict[str, Task]
     qna: dict
@@ -88,7 +95,8 @@ class State:
     job: asyncio.Task
     error: str          # last error
     metrics: Metrics    # track RCS metrics
-    # sim: list[Problem]  # self-evolving memory
+    # sim: list           # self-evolving memory
+    memory: list
     paused: bool = False   # pause button
 
 # # # # class RecoveringReAct(dspy.ReAct):  
@@ -228,16 +236,20 @@ def require_approval(state: State, tool: dspy.Tool, goal: str):
             # state.trajectory += [state.goal]
             # if state.parent.title != state.current.title:
             #     state.tasks[state.parent.title]["trajectory"] += [goal]
-            state.tasks[state.current.title]["trajectory"] += [goal]
+            # state.tasks[state.current.title]["trajectory"] += [goal]
             return await tool.acall(**kwargs)
         else:
             log_error(f"Tool '{tool.name}' call denied: {kwargs}. Reason: {state.resolution}")
+            state.tasks[state.current.title]["dataset"] += [
+                {"rule_when_calling_tools": state.resolution}
+            ]
             # return f"Tool call denied by user. Reason: {state.resolution}"
             return f"Tool '{tool.name}' call denied: {kwargs}. Reason: {state.resolution}"
     return wrapped
 
 async def self_learn(state: State, tasks: list[Task]):
     """Run a self-learning iteration on the given tasks, sharing the dataset"""
+    log_internal_event(f"[Optimus] Self learning task {[task.title for task in tasks]}")
     original_states = {}
     try:
         state.learn_flag = True
@@ -249,9 +261,9 @@ async def self_learn(state: State, tasks: list[Task]):
             # log_internal_event(f"[RECURSE] Original state of [{task.title}] is [{state.tasks[task.title]["state"]}]")
             original_states[task.title] = state.tasks[task.title]["state"]  # remember original state
             state.tasks[task.title]["state"] = "learning"                   # flag task as learning
-        dataset = list(set(dataset))
+        # dataset = list(set(dataset))
 
-        if len(dataset) > 0:
+        if len(state.tasks[task.title]["dataset"]) > 0:
             for task in tasks:
                 log_internal_event(f"[RECURSE] Updating task [{task.title}] with dataset {json.dumps(dataset, indent=4)}")
                 # merge = dspy.ChainOfThought("old_task, updates: list, focus -> updated_task")
@@ -266,6 +278,8 @@ async def self_learn(state: State, tasks: list[Task]):
                 )
                 task.task = merging.updated_task
                 state.tasks[task.title]["old_task"] = state.tasks[task.title]["task"]
+                # state.tasks[task.title]["task"] += f"\n\n{merging.updated_task}"
+                # task.task += f"\n\n{merging.updated_task}"
                 state.tasks[task.title]["task"] = merging.updated_task
                 task.task = merging.updated_task
     finally:

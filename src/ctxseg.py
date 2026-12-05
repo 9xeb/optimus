@@ -36,9 +36,10 @@ class RCS(dspy.Module):
     #             f"You must wrap `{name}` with `run_tools`."
     #         )
 
-    def __init__(self, state: State, tools: list[dspy.Tool] = None, info: list = None):
+    def __init__(self, state: State, tools: list[dspy.Tool] = None, info: list = None, context_segmentation: bool = False):
         super().__init__()
 
+        self.context_segmentation = context_segmentation
         self.info = info if info else {}    # additional info to always pass to agents
         self.external_tools = tools if tools else []
         self.external_tools_dict = {
@@ -90,7 +91,7 @@ class RCS(dspy.Module):
         1. Re-Route to existing task if present.
         2. Grow new root task otherwise.
         3. When the root task is done, waits for user review in self.state
-        4. If review is not empty, grow a new root task dependent on the previous root task        
+        4. If review is not empty, grow a new root task dependent on the previous root task
         """
         self.state.error = None
         try:
@@ -189,7 +190,9 @@ class RCS(dspy.Module):
                     # task=task_payload.task,
                     # kind=task_payload.kind,
                     # ttl=task_payload.ttl
-                    subtasks=[task_payload]
+                    # steps=[task_payload],
+                    steps=[task],
+                    parallel=False
                 )
                 self.state.tasks[self.state.parent.title]["tier"] += 1
 
@@ -247,14 +250,22 @@ class RCS(dspy.Module):
             # return dspy.Prediction(report="Agents crashed")
 
     # async def plan(self, title: str, task: str, kind: str, ttl: str):
-    async def plan(self, subtasks: list[Task]):
+    # TODO: implement parallel flag. Parallel tasks are run, for non-parallel tasks only the first is run
+    # async def plan(self, steps: list[Task], parallel: bool):
+    # async def plan(self, sequential_steps: list[str] = None, parallel_steps: list[str] = None):
+    async def plan(self, steps: list[str], parallel: bool):
         """
-        Submit a plan to solve what you think are the most impending subtasks of the main task, with the highest possibly granularity.
-        The plan will be carried out and a report will be returned.
+        Submit a plan as a list of low-level steps to solve what you think are the most impending points of the main task.
+        The plan will be carried out and a report for each step will be returned.
 
-        Plans can fail if the wording you provided is too complex or the underlying agent made some mistakes.
+        Steps in a plan can fail if the wording you provided is too complex or the underlying agent made some mistakes.
         In that case, think outside the box and attempt novel approaches through this same interface.
+
+        Declare if all the steps can run in parallel via the `parallel` flag. 
         """
+        # If the steps in the plan can be executed in parallel, you must declare it by setting the `parallel` flag to True.
+        # Example call:
+        #     next_tool_args = {"steps": [{"title": "...", "task": "...", "kind": "...", "ttl": ...}, {"title": ...}, {"title": ...}]}
         # Args:
         #     title: title of the part.
         #     task: instructions to perform the part.
@@ -269,9 +280,38 @@ class RCS(dspy.Module):
         #     kind="simple" if kind != "root" else kind,
         #     ttl=ttl
         # )
+
+        # Reformat agent-friendly steps into program-friendly Tasks
+        steps = [
+            Task(
+                title=step,
+                task=step,
+                kind=self.state.current.kind if self.state.current.task == step else "simple",
+                ttl="60"
+            )
+            for step in steps
+        ]
+
         self.state.error = None # clear errors
         outputs = []
-        for subtask in subtasks:
+        ghost_outputs = []
+
+        # Plan control: explore vs exploit
+        if not parallel and len(steps) > 1:
+            # Trick the LLM into providing small steps, run them all if parallel, else run only the first one
+            # If plan is not explicitly parallel, only run the first task to mitigate speculating too far away
+            # This increases chance that the first step is a small step when in discovery, and also capitalizes on situations where parallelizing is good (e.g. RCA ten k8s namespaces after discovery without losing track of them)
+            steps = [steps[0]]
+            ghost_outputs += [
+                {"title": step.title} | {
+                    # "report": f"Suspended to allow report review of previous step: {steps[0].title}."
+                    "report": f"Skipped to allow revising the next plan in light of new information from: [{steps[0].title}]."
+                    }
+                for step in steps[1:]
+            ]
+
+
+        for subtask in steps:
             # Override non-root task type, for now
             if subtask.kind != "root":
                 subtask.kind = "simple"
@@ -311,29 +351,43 @@ class RCS(dspy.Module):
                         for dependency in self.state.tasks[subtask.title]["dependencies"]:
                             if self.state.tasks[dependency]["kind"] == "root":
                                 await self.plan(
-                                    subtasks=[
-                                        Task(
-                                            title=dependency,
-                                            task=self.state.tasks[dependency]["task"],
-                                            kind=self.state.tasks[dependency]["kind"],
-                                            ttl=self.state.tasks[dependency]["ttl"],
-                                        )
-                                    ]
+                                    # steps=[
+                                    #     Task(
+                                    #         title=dependency,
+                                    #         task=self.state.tasks[dependency]["task"],
+                                    #         kind=self.state.tasks[dependency]["kind"],
+                                    #         ttl=self.state.tasks[dependency]["ttl"],
+                                    #     )
+                                    # ],
+                                    steps=[dependency],
+                                    parallel=False
                                 )
 
-                    # 2. Route to module according to task's kind
-                    if subtask.kind.lower() in ["simple"]:
-                        module = OAgent(state=self.state, tools=self.external_tools, discovery=True)
+                    # 2. Route to module according to task's kind and context segmentation policy
+                    if (subtask.kind.lower() in ["simple"]) or not self.context_segmentation:
+                        module = OAgent(
+                            state=self.state,
+                            tools=self.external_tools,
+                            discovery=True,
+                            dataset=self.state.tasks[subtask.title]["dataset"],
+                            memory=self.state.memory
+                        )
                     else:
                         # agent capable of spawning other agents
-                        # module = OAgent(state=self.state, tools=[dspy.Tool(self.plan), dspy.Tool(self.user)], discovery=False)
-                        module = OAgent(state=self.state, tools=[dspy.Tool(self.plan)], discovery=False)
+                        # module = OAgent(state=self.state, tools=[dspy.Tool(func=self.plan), dspy.Tool(func=self.plan, name="revise_plan")], discovery=False, dataset=self.state.tasks[subtask.title]["dataset"])
+                        module = OAgent(
+                            state=self.state,
+                            tools=[dspy.Tool(func=self.plan)],
+                            discovery=False,
+                            dataset=self.state.tasks[subtask.title]["dataset"],
+                            memory=self.state.memory
+                        )
                         await self.state.actions.put({"task": subtask.title, "data": "Breaking down the task..."})
                     log_internal_event(f"Awakened list: {self.awakened_list}")
 
                     # 3. Build up info for RAG (includes working memory)
                     # info = self.build_tips(task) + self.build_working_memory(task)
-                    info = self.build_working_memory(subtask)
+                    # # # # info = self.build_working_memory(subtask)
 
                     # 4. Run task
                     log_internal_event(f"[RCS] Running task")
@@ -358,7 +412,7 @@ class RCS(dspy.Module):
                         execution = await self.recurse(
                             module=module,
                             task=subtask,
-                            info=info
+                            # info=info
                         )
                         if subtask.kind in ["complex", "root"]:
                             # Restore focus to parent root task
@@ -380,8 +434,16 @@ class RCS(dspy.Module):
                         # Update working memory index
                         self.awakened_list += [subtask.title]
 
+                        # outputs += [
+                        #     {"title": subtask.title} | self.state.tasks[subtask.title]
+                        # ]
                         outputs += [
-                            {"title": subtask.title} | self.state.tasks[subtask.title]
+                            {
+                                "title": subtask.title,
+                                "report": self.state.tasks[subtask.title]["report"],
+                                "dataset": self.state.tasks[subtask.title]["dataset"],
+                                "timestamp": self.state.tasks[subtask.title]["timestamp"]
+                            }
                         ]
                     except (dspy.LMError, dspy.AdapterParseError) as e:
                         log_error(f"[AGENTS] [{subtask}] ERROR: {e}")
@@ -391,74 +453,104 @@ class RCS(dspy.Module):
                 self.state.error = f"Agents are failing, this is most likely a bug: {e}"
                 raise e
 
-        # Return reports in LLM-friendly format
-        # log_internal_event(f"Returning task: {subtask}")
-        # return [
-        #     {"title": subtask.title} | self.state.tasks[subtask.title]
-        # ]
-        # return {"title": subtask.title} | self.state.tasks[subtask.title]
         log_internal_event(f"Returning task: {outputs}")
-        return outputs
+        return outputs + ghost_outputs
 
-    async def recurse(self, module: dspy.Module, task: Task, info: list, retries: int = 3):
+    async def recurse(self, module: dspy.Module, task: Task, retries: int = 3):
         """
         Run a dspy.module against a task with RAG info
 
         Return:
             a report on the task
         """
-        prediction = dspy.Prediction(answer="Agent was unable to complete the task.")
+        prediction = dspy.Prediction(final_answer="Agent was unable to complete the task.", dataset=[], memory=[])
         with dspy.utils.usage_tracker.track_usage() as usage_tracker:
             try:
 
                 self.state.current = task
 
-                # Pre self-learn
-                self_learn(state=self.state, tasks=[self.state.current, self.state.parent])
-                # for task in [self.state.current, self.state.parent]:
-                #     dataset = list(set(self.state.tasks[task.title]["dataset"] + self.state.tasks[self.state.parent.title]["dataset"]))
-                #     log_internal_event(f"[RECURSE] Updating task [{task.title}] with dataset {json.dumps(dataset, indent=4)}")
-                #     merge = dspy.ChainOfThought("old_task, updates: list -> updated_task")
-                #     merging = merge(
-                #         old_task=task.task,
-                #         # knowledge is propagated from parent
-                #         updates=dataset
-                #     )
-                #     task.task = merging.updated_task
-                #     self.state.tasks[task.title]["old_task"] = self.state.tasks[task.title]["task"]
-                #     self.state.tasks[task.title]["task"] = merging.updated_task
-                #     task.task = merging.updated_task
+                # # Pre self-learn
+                # if self.state.current.kind == "root":
+                #     await self_learn(state=self.state, tasks=[self.state.current])
+                # else:
+                #     await self_learn(state=self.state, tasks=[self.state.current, self.state.parent])
 
-                log_payload = {"info": info, "task": task}
+                log_payload = {"task": task}
                 log_internal_event(f"[RECURSE] {json.dumps(log_payload, indent=4, default=str)}")
                 # Stream tokens to specified asyncio queue
                 prediction = await stream_dspy_program(
                     state=self.state,
                     queues=[self.state.tokens],
                     module=module,
-                    # task=task,
-                    # task={"title": task.title, "task": task.task, "dependencies": task.dependencies},
-                    # task={"title": task.title, "task": task.task},
-                    # task=task.task,
                     task=task,
-                    info=info,
+                    extra_dataset=self.build_working_memory(task),
                 )
-                # Propagate dataset for self-learning
-                log_internal_event("[RECURSE] Propagating dataset.")
-                self.state.tasks[self.state.current.title]["dataset"] += prediction.dataset
-                self.state.tasks[self.state.parent.title]["dataset"] += prediction.dataset
+                # Update visible report
+                log_internal_event(f"[RECURSE] Storing report for [{task.title}] in shared state.")
+                self.state.tasks[self.state.current.title]["report"] = prediction.final_answer
+                # # Propagate dataset for self-learning
+                # log_internal_event(f"[RECURSE] Propagating dataset for [{task.title}].")
+                # for incoming in prediction.dataset:
+                #     if incoming["name"] not in [present["name"] for present in self.state.tasks[self.state.current.title]["dataset"]]:
+                #         self.state.tasks[self.state.current.title]["dataset"] += [incoming]
+                #     if incoming["name"] not in [present["name"] for present in self.state.tasks[self.state.parent.title]["dataset"]]:
+                #         self.state.tasks[self.state.parent.title]["dataset"] += [incoming]
+                # # self.state.tasks[self.state.current.title]["dataset"] += prediction.dataset
+                # # self.state.tasks[self.state.parent.title]["dataset"] += prediction.dataset
+                # log_internal_event(f"[RECURSE] Propagated dataset for [{task.title}].")
 
-                # Post self-learn
-                self_learn(state=self.state, tasks=[self.state.current, self.state.parent])
-                # for task in [self.state.current, self.state.parent]:
-                #     log_internal_event(f"[RECURSE] Updating task [{task.title}]")
-                #     merge = dspy.ChainOfThought("old_task, updates -> updated_task")
-                #     merging = merge(old_task=task.task, updates=self.state.tasks[task.title]["dataset"])
-                #     task.task = merging.updated_task
-                #     self.state.tasks[task.title]["old_task"] = self.state.tasks[task.title]["task"]
-                #     self.state.tasks[task.title]["task"] = merging.updated_task
-                #     task.task = merging.updated_task
+                # # Post self-learn
+                # if self.state.current.kind == "root":
+                #     await self_learn(state=self.state, tasks=[self.state.current])
+                # else:
+                #     await self_learn(state=self.state, tasks=[self.state.current, self.state.parent])
 
+                # If agent declares failure, escalate, otherwise go for a normal report review
+                # if prediction.failure:
+                #     await self.escalate(questions=[prediction.final_answer])
+                #     retries = 3     # reset retries
+                #     raise dspy.LMError(message="LLM declared task failure, retrying.")
+                # else:
+                if self.state.current.kind == "root":
+                    log_internal_event(f"[RECURSE] Asking for a review of root task: [{self.state.current.title}]")
+                    self.state.situation = {
+                        "type": "review",
+                        "trajectory": self.state.tasks[self.state.current.title]["trajectory"],
+                        "task": task.title
+                    }
+                    log_internal_event(f"[SITUATION] {self.state.situation}")
+                    await self.state.situation_event.wait()
+                    self.state.situation = {}           # clear situation so backend knows
+                    self.state.situation_event.clear()  # signal backend
+                    if self.state.resolution:
+                        log_internal_event(f"[RECURSE] Storing user task review: [{self.state.resolution}] in dataset.")
+                        # self.state.tasks[self.state.current.title]["task"]  OLLARE - store as user message not tool call
+                        self.state.tasks[self.state.current.title]["dataset"] += [
+                            {"input": self.state.tasks[self.state.current.title]["report"], "output": self.state.resolution, "persistent": True}
+                        ]
+                        # self.state.tasks[self.state.current.title]["dataset"] += [
+                        #     {
+                        #         "tool_calls": {
+                        #             "tool_calls": [
+                        #                 {
+                        #                     # IDs contain goal and name, outputs are stored elsewhere
+                        #                     # So items in trajectory can be reused while changing their outputs
+                        #                     "id": json.dumps({"goal": f"Review task: [{task.title}].", "name": prediction.final_answer}),
+                        #                     "name": prediction.final_answer,
+                        #                 }
+                        #             ],
+                        #             "tool_call_results": [
+                        #                 {
+                        #                     "call_id": json.dumps({"goal": f"Review task: [{task.title}].", "name": prediction.final_answer}),
+                        #                     "name": prediction.final_answer,
+                        #                     "value": self.state.resolution,
+                        #                     "is_error": True
+                        #                 }                                        
+                        #             ]
+                        #         }
+                        #     }
+                        # ]
+                        raise dspy.LMError(message="User was not satisfied, retrying.")
 
             except (dspy.LMError, dspy.AdapterParseError) as e:
                 log_error(f"DSPy LM Error: {e}")
@@ -466,86 +558,118 @@ class RCS(dspy.Module):
                 # Retry a bunch of times (LLM backend might be flaky)
                 if retries > 0:
                     await asyncio.sleep(3)
+                    self.state.tasks[task.title]["trajectory"] = [] # reset trajectory
                     # Retry failing agents
                     prediction = await self.recurse(
                         module=module,
                         task=task,
                         # info=self.build_info(task.kind), # rebuild info after qna update
                         # info=self.build_tips(task.kind) + self.build_working_memory(task.kind), # rebuild info after qna update
-                        info=self.build_working_memory(task), # rebuild working memory
+                        # info=self.build_working_memory(task), # rebuild working memory
                         retries=retries-1,
                     )
-                # else:
-                #     raise e         # raise it to self.agents
-            # finally:
-            #     log_internal_event(f"[RCS] Updating token count and returning answer for [{task.title}].")
-            #     for model, usage in usage_tracker.get_total_tokens().items():
-            #         self.state.metrics.prompt_tokens += usage.get("prompt_tokens", 0)
-            #         self.state.metrics.completion_tokens += usage.get("completion_tokens", 0)
-        
-        self.state.tasks[task.title]["dataset"] += prediction.dataset
+
+        # self.state.tasks[task.title]["dataset"] += prediction.dataset
+        log_error(f"[RCS] Memory is: {json.dumps(self.state.memory, indent=4)}")
         return prediction
 
-    # # # # async def user(self, questions: list[str]):
-    # # # #     """
-    # # # #     Escalate to the user, when the agent interface proves unable to complete the task.
-    # # # #     """
-    # # # #     update_action_metrics(state=self.state, action_count=1)
-    # # # #     # Escalate to the user for guidance when unable to fully complete the task.
-    # # # #     try:
-    # # # #         answers = []
-    # # # #         for question in questions:
-    # # # #             # Trigger situation, await for user response
-    # # # #             self.state.situation = {"type": "question", "parent": self.state.current.title, "question": question}
-    # # # #             log_internal_event(f"[SITUATION] {json.dumps(self.state.situation, indent=4)}")
-    # # # #             await self.state.event.wait()
-    # # # #             self.state.situation = {}      # clear situation so backend knows
-    # # # #             answer = self.state.resolution
-    # # # #             self.state.event.clear()
+    # async def escalate(self, questions: list[str]):
+    #     """
+    #     Escalate with clear reasons, when faced with blocking issues and unable to complete the task.
+    #     """
+    #     update_action_metrics(state=self.state, action_count=1)
+    #     # Escalate to the user for guidance when unable to fully complete the task.
+    #     try:
+    #         answers = []
+    #         for question in questions:
+    #             # Trigger situation, await for user response
+    #             self.state.situation = {"type": "question", "parent": self.state.current.title, "question": question}
+    #             log_internal_event(f"[SITUATION] {json.dumps(self.state.situation, indent=4)}")
+    #             await self.state.situation_event.wait()
+    #             self.state.situation = {}      # clear situation so backend knows
+    #             answer = self.state.resolution
+    #             self.state.situation_event.clear()
 
-    # # # #             # Update examples dataset
-    # # # #             # self.state.qna[question] = {"kind": self.state.current.kind, "content": "User: "+answer}
-    # # # #             # self.state.qna[question] = {"title": self.state.current.title, "content": "User: "+answer}
-    # # # #             self.state.tasks[self.state.parent.title]["dataset"] += [{
-    # # # #                 "question": question,
-    # # # #                 "answer": "User: "+answer
-    # # # #             }]
-    # # # #             # Signal that task needs refinement
-    # # # #             self.state.tasks[self.state.parent.title]["tier"] = 0
-    # # # #             # log_internal_event(f"[RCS] {self.state.qna}")
-    # # # #             log_internal_event(f"[RCS] Updated QnA for [{self.state.current.title}]: {self.state.tasks[self.state.parent.title]["dataset"]}")
-    # # # #             answers += [{"question": question, "answer": answer}]
-    # # # #     except Exception as e:
-    # # # #         log_error(f"User error: {e}")
-    # # # #         self.state.error = f"User escalation is failing, this is most likely a bug: {e}"
-    # # # #         raise e
-    # # # #     return answers
+    #             # Update examples dataset
+    #             # self.state.qna[question] = {"kind": self.state.current.kind, "content": "User: "+answer}
+    #             # self.state.qna[question] = {"title": self.state.current.title, "content": "User: "+answer}
+    #             self.state.tasks[self.state.parent.title]["dataset"] += [
+    #                 json.dumps({
+    #                     "question": question,
+    #                     "answer": "User: "+answer
+    #                 })
+    #             ]
+    #             # Signal that task needs refinement
+    #             self.state.tasks[self.state.parent.title]["tier"] = 0
+    #             # log_internal_event(f"[RCS] {self.state.qna}")
+    #             log_internal_event(f"[RCS] Updated QnA for [{self.state.current.title}]: {self.state.tasks[self.state.parent.title]["dataset"]}")
+    #             answers += [{"question": question, "answer": answer}]
+    #     except Exception as e:
+    #         log_error(f"User error: {e}")
+    #         self.state.error = f"User escalation is failing, this is most likely a bug: {e}"
+    #         raise e
+    #     return answers
 
     def build_working_memory(self, task: Task):
-        """Rebuild working memory for context"""
+        """
+        Rebuild working memory for agent, in dspy.History compatible format.
+        Combines the dataset, previous sub-agent reports and current time.
+        """
         log_internal_event(f"[RCS] Rebuilding working memory for RAG of task [{task.title}]")
-        info = [{"current_time": datetime.datetime.now(datetime.UTC).isoformat()}]
-        # info += [
-        #     {
-        #         # "trajectory": self.state.tasks[self.state.parent.title]["trajectory"],
-        #         # "past_mistakes": [asdict(problem) for problem in self.state.sim],
-        #         "working_memory": [
-        #             {
-        #                 "title": awakened,
-        #                 "answer": self.state.tasks[awakened].get("report"),
-        #             }
-        #             for awakened in self.awakened_list
-        #         ]
-        #     }
-        #     # | self.info
-        # ]
+        info = [
+            {"input": "current_time", "output": str(datetime.datetime.now(datetime.UTC).isoformat())}
+        ]
         info += [
-            {
-                "goal": awakened,
-                "output": self.state.tasks[awakened].get("report"),
-            }
+            {"input": awakened, "output": self.state.tasks[awakened].get("report")}
             for awakened in self.awakened_list
         ]
+        # info = [
+        #     {
+        #         "tool_calls": {
+        #             "tool_calls": [
+        #                 {
+        #                     "id": "current_time",
+        #                     "call_id": "current_time",
+        #                     "name": "current_time",
+        #                     "args": {}
+        #                     # "value": datetime.datetime.now(datetime.UTC).isoformat()
+        #                 }
+        #             ],
+        #             "tool_call_results": [
+        #                 {
+        #                     "call_id": "current_time",
+        #                     "name": "current_time",
+        #                     "value": datetime.datetime.now(datetime.UTC).isoformat(),
+        #                     "is_error": False
+        #                 }
+        #             ]
+        #         }
+        #     }
+        # ]
+        # if len(self.awakened_list) > 0:
+        #     info += [
+        #         {
+        #             "tool_calls": {
+        #                 "tool_calls": [
+        #                     {
+        #                         "id": awakened,
+        #                         "name": awakened,
+        #                         "args": {}
+        #                     }
+        #                     for awakened in self.awakened_list
+        #                 ],
+        #                 "tool_call_results": [
+        #                     {
+        #                         "call_id": awakened,
+        #                         "name": awakened,
+        #                         "value": self.state.tasks[awakened].get("report")
+        #                     }
+        #                     for awakened in self.awakened_list
+        #                 ]
+        #             }
+        #         }
+        #     ]
+        # info += self.state.tasks[self.state.parent.title]["dataset"]        # import dataset from parent
         log_internal_event(f"[RCS] Working memory: {json.dumps(info, indent=4)}")
         return info
 

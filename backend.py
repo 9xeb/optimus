@@ -22,12 +22,13 @@ parser = argparse.ArgumentParser(
 # parser.add_argument('-l', '--learn', action='store_true', help='enable learn mode')
 parser.add_argument('-f', '--file', help='Tasks file to load', required=False)
 parser.add_argument('-a', '--approval', action='store_true', help='Enable tool approval')
+parser.add_argument('-c', '--context-segmentation', action='store_true', help='Enable context segmentation')
 args = parser.parse_args()
 
 app = FastAPI()
 app.frontend("/", directory="src/dist")
 
-optimus = Optimus(filepath=args.file, approval=args.approval)
+optimus = Optimus(filepath=args.file, approval=args.approval, context_segmentation=args.context_segmentation)
 
 @app.get("/health")
 async def health():
@@ -99,16 +100,16 @@ async def update_task(task: TaskPayload):
     if result is not None:
         raise HTTPException(status_code=404, detail=result)
     if task.tip:
-        log_error(f"[BACKEND] Ingesting user tips.")
-        # Regenerate temporary task to satisfy grow
-        temp_task = Task(
-            title=task.task,
-            # Grab existing specs from historical memory
-            task=optimus.state.tasks[task.task]["kind"],
-            kind=optimus.state.tasks[task.task]["kind"],
-            ttl=optimus.state.tasks[task.task]["ttl"]
-        )
-        optimus.grow(task=temp_task, new_examples=[task.tip])
+        # # Regenerate temporary task to satisfy grow
+        # temp_task = Task(
+        #     title=task.task,
+        #     # Grab existing specs from historical memory
+        #     task=optimus.state.tasks[task.task]["kind"],
+        #     kind=optimus.state.tasks[task.task]["kind"],
+        #     ttl=optimus.state.tasks[task.task]["ttl"]
+        # )
+        # await optimus.grow(task=temp_task, new_examples=[task.tip])
+        await optimus.grow(new_examples=[task.tip])
 
 @app.delete("/tasks/{name}")
 async def delete_task(name: str):
@@ -177,8 +178,8 @@ async def review_situation(review: dict):
         # await cancel_tasks()
         # await optimus.stop()
         # 2. Refine parent task and current task
-        optimus.grow(task=optimus.state.parent, new_examples=[review.get("review")])
-        optimus.grow(task=optimus.state.current, new_examples=[review.get("review")])
+        await optimus.grow(task=optimus.state.parent, new_examples=[review.get("review")])
+        await optimus.grow(task=optimus.state.current, new_examples=[review.get("review")])
         # 3. Re-run task
         # return await run_task(name=root_task)
         # optimus.state.tasks[optimus.state.parent.title]["tips"] += [

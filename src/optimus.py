@@ -25,13 +25,13 @@ class Optimus():
     Support env vars for connecting to OpenAI compatible APIs, Mlflow and a single MCP server.
     """
     def __init__(self, filepath: str = None, approval: bool = False, context_segmentation: bool = False):
-        lm = dspy.LM(
+        self.lm = dspy.LM(
             os.environ["OPENAI_API_MODEL"],
             api_base=os.environ["OPENAI_API_BASE"],
             api_key=os.environ["OPENAI_API_KEY"],
             model_type="chat",      # forces requesting streaming
             engine="litellm",       # forces engine capable of requesting streaming
-            reasoning_effort="none",                          # we let ReAct do the reasoning
+            # reasoning_effort="none",                          # we let ReAct do the reasoning
             headers={"x-opencode-session": "optimus-agents"}, # necessary for OpenCode GO
             cache=False,     # stored in ~/.dspy_cache
         )
@@ -40,7 +40,14 @@ class Optimus():
         # dspy.configure(lm=lm, adapter=dspy.JSONAdapter(), track_usage=True)
 
         # Native function calling, if available provider-side, improves tool calling consistency
-        dspy.configure(lm=lm, adapter=dspy.JSONAdapter(use_native_function_calling=True), track_usage=True)
+        dspy.configure(lm=self.lm, adapter=dspy.XMLAdapter(
+            use_native_function_calling=True,
+            parallel_tool_calls=True          # TODO: investigate how this works
+        ), track_usage=True)
+        # dspy.configure(lm=self.lm, adapter=dspy.ChatAdapter(
+        #     use_native_function_calling=True,
+        #     parallel_tool_calls=True          # TODO: investigate how this works
+        # ), track_usage=True)
         # dspy.configure(
         #     lm=lm,
         #     adapter=dspy.JSONAdapter(use_native_function_calling=False), # easier for smaller models
@@ -60,6 +67,7 @@ class Optimus():
 
         # Shared data between async Backend <-> Optimus <-> RCS
         self.state = State(
+            lm=self.lm,
             filepath=filepath,        # RCS needs it to update memory file after clean execution
             tasks={},                 # RCS working memory
             qna={},                   # RCS long term memory, a.k.a examples
@@ -78,8 +86,9 @@ class Optimus():
             job=None,                 # Backend ensures consistency against incoming requests
             error=None,               # Frontend displays this in case of problems
             metrics=Metrics(),        # RCS metrics (actions per minute)
-            # sim=[]                    # Experimental self-evolving memory of problems and actions taken to solve them
-            paused=False               # Pause button
+            # sim=[],                    # Experimental self-evolving memory of problems and actions taken to solve them
+            paused=False,              # Pause button
+            memory=[]
         )
         # Load memories from file
         if self.state.filepath and Path(self.state.filepath).exists():
@@ -115,6 +124,7 @@ class Optimus():
                             dspy.Tool.from_mcp_tool(session, tool)
                             for tool in tools.tools
                             if tool.name != "sandbox_execute_code" # hide problematic tool
+                            # if tool.name == "sandbox_execute_bash" # hide problematic tool
                         ]
 
                         gated_mcp_tools = [
@@ -161,15 +171,47 @@ class Optimus():
             raise e
 
     # def grow(self, task: str, new_examples: list):
-    async def grow(self, task: Task, new_examples: list = None):
+    # async def grow(self, task: Task, new_examples: list = None):
+    async def grow(self, new_examples: list = None):
         """Refine the given task's instructions using the available examples"""
         if new_examples is None:
             new_examples = []
-        if self.state.tasks.get(task.title):
-            self.state.tasks[task.title]["dataset"] += new_examples
-            await self_learn(state=self.state, tasks=[task])
+        new_dataset_entries = [
+            {"question": item}
+            for item in new_examples
+            # {
+            #     "tool_calls": {
+            #         "tool_calls": [
+            #             {
+            #                 "id": item,
+            #                 "name": item
+            #             }
+            #             for item in new_examples
+            #         ],
+            #         "tool_call_results": [
+            #             {
+            #                 "id": item,
+            #                 "name": item,
+            #                 "value": item,
+            #                 "is_error": False
+            #             }
+            #             for item in new_examples
+            #         ]
+            #     }
+            # }
+        ]
+        self.state.tasks[self.state.current.title]["dataset"] += new_dataset_entries
+        self.state.tasks[self.state.parent.title]["dataset"] += new_dataset_entries
+        log_internal_event(f"[Optimus] Updated dataset for running tasks: [{self.state.current.title}, {self.state.parent.title}]")
 
-            log_internal_event(f"[Optimus] Updated task: [{task.title}]")
+        # if self.state.tasks.get(task.title):
+        #     self.state.tasks[task.title]["dataset"] += [
+        #         {"name": item, "value": item}
+        #         for item in new_examples
+        #     ]
+        #     # self.state.tasks[task.title]["dataset"] += new_examples
+        #     await self_learn(state=self.state, tasks=[task])
+        #     log_internal_event(f"[Optimus] Updated dataset for task: [{task.title}]")
 
 
     def prune(self, task: str):
