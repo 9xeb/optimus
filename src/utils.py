@@ -1,4 +1,5 @@
 import asyncio
+import datetime
 from dataclasses import dataclass, field
 import numpy
 import dspy
@@ -10,14 +11,22 @@ from src.log import log_internal_event, log_error
 
 @dataclass
 class Task:
-    """A payload containing a task and its dependencies"""
+    """A payload containing a task"""
     title: str = field(metadata={"description": "Title of the task. Must include the name of the entities involved, to avoid ambiguities with other, similar tasks applied to other entities."})
     task: str = field(metadata={"description": "Detailed instructions on what the task should do."})
     kind: str = field(metadata={"description": "The kind of task."})
     # kind: str = field(metadata={"description": "The kind of task. Only kind 'simple' is allowed."})
-    ttl: int = field(metadata={"description": "How long a report from this task should be considered valid, in minutes."})
+    # ttl: int = field(metadata={"description": "How long a report from this task should be considered valid, in minutes."})
     # parallel: bool = field(default=False, metadata={"description": "True if the task can run in parallel with the rest."})
+    status: str = "sleeping"
 
+    imports: list["Task"] = field(default_factory=list)
+    parents: list["Task"] = field(default_factory=list)
+    children: list["Task"] = field(default_factory=list)
+
+    # memory: list[dict] = field(default_factory=list)
+    output: str = None
+    timestamp: str = None
     # # # # # dependencies field allows the LLM to write coherent architectures
     # # # # dependencies: list[str] = field(metadata={"description": "Titles of previous tasks that this task would benefit from knowing about."})
     # # # # def __post_init__(self):
@@ -28,7 +37,7 @@ class CompactTool(dspy.Tool):
     def __str__(self):
         params = ", ".join(self.args)
         return f"{self.name}({params}) — see `describe_tools` for details."
- 
+
 @dataclass
 class ToolCall:
     """Data structure containing a valid tool call"""
@@ -65,23 +74,22 @@ class Problem:
 @dataclass
 class Metrics:
     """Model metrics"""
+    sizes: list[int]                # max size reached by each context
+    reuses: list[float]       # avg token/char reuse rate
     last_action_time: float = time.time()
     actions: int = 0        # total amount of actions taken
     elapsed_time: float = 0         # total elapsed time between actions
     apm: float = 0
-    # prompt_tokens: int = 0
-    # completion_tokens: int = 0
-    # prompt_tps: int = 0
-    # completion_tps: int = 0
 @dataclass
 class State:
     """The state of an Optimus instance"""
     lm: dspy.LM     # For debugging
     filepath: str   # where to persist memory
-    tasks: dict[str, Task]
+    tasks: dict[str, Task]                          # this is like RAM
     qna: dict
-    parent: str  # the parent task
-    current: str # the current task
+    root: Task    # the root task
+    parent: Task  # the parent task
+    current: Task # the current task
     # discovered_tools: list[str] # used to track discovered tools in a context
     # approval: bool      # whether to ask for tool and agents approval
     goal: str  # the current goal for the situation
@@ -97,7 +105,9 @@ class State:
     metrics: Metrics    # track RCS metrics
     # sim: list           # self-evolving memory
     memory: list
+    historical_memory: list      # non-connected list of tool outputs, for historical search
     paused: bool = False   # pause button
+    # session: list[dict]
 
 # # # # class RecoveringReAct(dspy.ReAct):  
 # # # #     def __init__(self, signature, tools, max_iters=20):  
@@ -189,7 +199,8 @@ async def stream_dspy_program(state: State, queues: list[asyncio.Queue], module:
     )
     # Run program=module+arguments and stream output fields
     try:
-        prediction = dspy.Prediction(answer="", optimized_task=state.current.task)
+        # prediction = dspy.Prediction(answer="", optimized_task=state.current.task)
+        prediction = dspy.Prediction(answer="")
         async for chunk in streamer(**kwargs):          # pass signature values to module inside streamer
             # log_error(f"Got chunk: {chunk}")
             if isinstance(chunk, dspy.streaming.StreamResponse):
@@ -219,32 +230,50 @@ async def stream_dspy_program(state: State, queues: list[asyncio.Queue], module:
 def require_approval(state: State, tool: dspy.Tool, goal: str):
     """Simple wrapper for human approval of tool call"""
     async def wrapped(**kwargs):
+        # # Store tool approval request to memory
+        # state.memory.append(
+        #     {
+        #         "task": state.current.title,
+        #         "timestamp": datetime.datetime.now(datetime.UTC).isoformat(),
+        #         "source": "tool-approval-request",
+        #         "input": goal,
+        #         "output": f"{tool.name}({", ".join(kwargs)})"
+        #         # "output": ADD USER FEEDBACK HERE
+        #     }
+        # )
+
+        original_situation = state.situation.copy()    # shallow copy, references to memories are still shared
         state.situation = {
             "type": "tool-approval",
-            "parent": state.current.title,
+            "root": state.root.title,
+            "task": state.current.title,
             "tool": tool.name,
             "args": kwargs,
             "justification": goal,
-            # "trajectory": state.trajectory          # trajectory so far
-            "trajectory": state.tasks[state.parent.title]["trajectory"]
+            "memory": state.current.memory
         }
         log_internal_event(f"[SITUATION] {state.situation}")
         await state.situation_event.wait()
-        state.situation = {}
+        state.situation = original_situation
         state.situation_event.clear()
+        state.situation = None
         if not state.resolution:    # No feedback from user = approved
-            # state.trajectory += [state.goal]
-            # if state.parent.title != state.current.title:
-            #     state.tasks[state.parent.title]["trajectory"] += [goal]
-            # state.tasks[state.current.title]["trajectory"] += [goal]
             return await tool.acall(**kwargs)
         else:
-            log_error(f"Tool '{tool.name}' call denied: {kwargs}. Reason: {state.resolution}")
-            state.tasks[state.current.title]["dataset"] += [
-                {"rule_when_calling_tools": state.resolution}
+            feedback = f"Tool call {tool.name}({", ".join(kwargs)}) denied. Reason: {state.resolution}"
+            log_error(feedback)
+            # Only thing worth remembering is why the user refused the tool call
+            state.current.memory += [
+                {
+                    "task": state.current.title,
+                    "source": "user",
+                    "timestamp": datetime.datetime.now(datetime.UTC).isoformat(),
+                    "input": goal,
+                    "output": feedback,
+                    "procedural": True
+                }
             ]
-            # return f"Tool call denied by user. Reason: {state.resolution}"
-            return f"Tool '{tool.name}' call denied: {kwargs}. Reason: {state.resolution}"
+            return feedback
     return wrapped
 
 async def self_learn(state: State, tasks: list[Task]):

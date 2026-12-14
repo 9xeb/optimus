@@ -1,4 +1,5 @@
 import asyncio
+import datetime
 from dataclasses import dataclass, field, asdict
 import json
 import os
@@ -69,14 +70,15 @@ class Optimus():
         self.state = State(
             lm=self.lm,
             filepath=filepath,        # RCS needs it to update memory file after clean execution
-            tasks={},                 # RCS working memory
+            tasks={},                 # RCS full state
             qna={},                   # RCS long term memory, a.k.a examples
+            root=None,                # RCS root task pin, used to build working memory
             parent=None,              # RCS parent task cursor, Frontend uses to graphically link situations to task
             current=None,             # RCS current task cursor
             # discovered_tools=[],      # RCS tracks discovered tools, clears with new task
             # approval=approval,        # Instructs RCS to for approvals or not
             goal=None,       # RCS enriches tool calls with motive, user approves via Backend
-            situation={},             # RCS generates situations for user
+            situation=None,             # RCS generates situations for user
             resolution=None,          # Situation feedback from user via Backend
             situation_event=asyncio.Event(),  # RCS and Backend signal each other when user provides feedback to get agent unstuck
             control_event=asyncio.Event(),    # RCS and Backend signal each other when user orders to pause/resume/checkpoint execution
@@ -85,19 +87,44 @@ class Optimus():
             trajectory=[],            # The current execution trajectory, as a list of action strings
             job=None,                 # Backend ensures consistency against incoming requests
             error=None,               # Frontend displays this in case of problems
-            metrics=Metrics(),        # RCS metrics (actions per minute)
+            metrics=Metrics(sizes=[], reuses=[]),        # RCS metrics (such as actions per minute)
             # sim=[],                    # Experimental self-evolving memory of problems and actions taken to solve them
             paused=False,              # Pause button
-            memory=[]
+            memory=[],                  # global memory set, masks applicable
+            historical_memory=[],
+            # session=[]
         )
         # Load memories from file
         if self.state.filepath and Path(self.state.filepath).exists():
             log_internal_event(f"[Optimus] Retrieving memories from file: {self.state.filepath}")
             with open(self.state.filepath, 'r', encoding='utf-8') as f:
-                memories = json.loads(f.read())
-                self.state.tasks = memories.get("tasks")
-                self.state.qna = memories.get("qna")
-                log_internal_event(f"[Optimus] Known Tasks: {json.dumps(self.state.tasks, indent=4)}")
+                contents = json.loads(f.read())
+                # memories_count = 0
+                for item in contents["tasks"]:
+                    # Build tasks first
+                    self.state.tasks = self.state.tasks | {
+                        item["title"]: Task(
+                            title=item["title"],
+                            task=item["title"],
+                            kind=item["kind"],
+                            imports=[],
+                            # memory=item["memory"]
+                        )
+                    }
+                    # if item["kind"] == "root":
+                    #     memories_count += len(item["memory"])
+                for item in contents["tasks"]:
+                    # Then build imports
+                    self.state.tasks[item["title"]].imports = [
+                        self.state.tasks[imported_task]
+                        for imported_task in item["imports"]
+                    ]
+                self.state.memory = contents["memory"]
+                # memories = json.loads(f.read())
+                # self.state.tasks = memories.get("tasks")
+                # self.state.qna = memories.get("qna")
+                log_internal_event(f"[Optimus] Known Tasks: {[task.title for title, task in self.state.tasks.items()]}")
+                log_internal_event(f"[Optimus] There are {len(self.state.memory)} unique memories, across {len(self.state.tasks.keys())} tasks.")
                 # log_internal_event(f"[Optimus] Known Examples: {json.dumps(self.state.qna, indent=4)}")
 
         self.approval = approval
@@ -177,42 +204,21 @@ class Optimus():
         if new_examples is None:
             new_examples = []
         new_dataset_entries = [
-            {"question": item}
+            {
+                "task": self.state.current.title,
+                "source": "directive",
+                "timestamp": datetime.datetime.now(datetime.UTC).isoformat(),
+                "input": self.state.current.task,
+                "output": item
+            }
             for item in new_examples
-            # {
-            #     "tool_calls": {
-            #         "tool_calls": [
-            #             {
-            #                 "id": item,
-            #                 "name": item
-            #             }
-            #             for item in new_examples
-            #         ],
-            #         "tool_call_results": [
-            #             {
-            #                 "id": item,
-            #                 "name": item,
-            #                 "value": item,
-            #                 "is_error": False
-            #             }
-            #             for item in new_examples
-            #         ]
-            #     }
-            # }
         ]
-        self.state.tasks[self.state.current.title]["dataset"] += new_dataset_entries
-        self.state.tasks[self.state.parent.title]["dataset"] += new_dataset_entries
-        log_internal_event(f"[Optimus] Updated dataset for running tasks: [{self.state.current.title}, {self.state.parent.title}]")
-
-        # if self.state.tasks.get(task.title):
-        #     self.state.tasks[task.title]["dataset"] += [
-        #         {"name": item, "value": item}
-        #         for item in new_examples
-        #     ]
-        #     # self.state.tasks[task.title]["dataset"] += new_examples
-        #     await self_learn(state=self.state, tasks=[task])
-        #     log_internal_event(f"[Optimus] Updated dataset for task: [{task.title}]")
-
+        self.state.memory += new_dataset_entries
+        # self.state.tasks[self.state.current.title].memory += new_dataset_entries
+        # self.state.tasks[self.state.current.title]["dataset"] += new_dataset_entries
+        # self.state.tasks[self.state.parent.title]["dataset"] += new_dataset_entries
+        log_internal_event(f"[Optimus] Grown dataset for running tasks: [{self.state.current.title}]")
+        # log_internal_event(f"[Optimus] Updated dataset for running tasks: [{self.state.current.title}, {self.state.parent.title}]")
 
     def prune(self, task: str):
         """Remove a root task"""
@@ -222,7 +228,7 @@ class Optimus():
         else:
             # Remove all references to task as a dependency
             for _,v in self.state.tasks.items():
-                v["dependencies"] = [dep for dep in v["dependencies"] if dep != task]
+                v.imports = [dep for dep in v.imports if dep.title != task]
             # Remove task
             del self.state.tasks[task]
             log_internal_event(f"[OPTIMUS] Removed all references to [{task}]")
@@ -232,11 +238,23 @@ class Optimus():
         """Reconnect task with new dependencies"""
         if task not in list(self.state.tasks.keys()):
             return f"Task [{task}] does not exist."
-        elif any(dep not in list(self.state.tasks.keys()) for dep in deps):
-            return f"At least one dependency in {deps} does not exist."
+        # elif any(dep not in list(self.state.tasks.keys()) for dep in deps):
+        #     return f"At least one dependency in {deps} does not exist."
         else:
             log_internal_event(f"[OPTIMUS] Grafting [{task}] with new dependencies: {deps}")
-            self.state.tasks[task]["dependencies"] = deps
+            for dep in deps:
+                if self.state.tasks.get(dep):
+                    # log_internal_event(f"Task [{dep}] becomes child of [{task}].")
+                    # self.state.tasks[task].children.append(self.state.tasks[dep])
+                    if self.state.tasks[dep].kind == "root":
+                        log_internal_event(f"[{task}] now imports [{dep}].")
+                        self.state.tasks[task].imports.append(self.state.tasks[dep])
+                    else:
+                        log_internal_event(f"[{task}] cannot import from [{dep}] because the latter is not a root task.")
+                else:
+                    log_internal_event(f"[{task}] cannot import from [{dep}] because the latter does not exist.")
+
+            # self.state.tasks[task]["dependencies"] = deps
 
             # # # Add tip (will be consumed at the next run of the task)
             # # if tip is not None:
@@ -248,18 +266,24 @@ class Optimus():
         """Create a new task, or update its dependencies"""
         # Ensure sane defaults for task
         if not self.state.tasks.get(task):
-            self.state.tasks[task] = {
-                "old_task": task,   # this is the previous iteration of the task, used to highlight differences with current task in UI
-                "task": task,
-                "kind": "root",
-                "state": "sleeping",
-                "tier": 1,  # starts at tier one to avoid refining nothing
-                "ttl": 60,  # 60 minutes by default
-                "dataset": [],     # consumed when refining task before start
-                # "tips": [],         # consumed during task execution
-                "qna": [],
-                "trajectory": []
-            }
+            self.state.tasks[task] = Task(
+                title=task,
+                task=task,
+                kind="root",
+                # ttl=60,
+            )
+            # self.state.tasks[task] = {
+            #     "old_task": task,   # this is the previous iteration of the task, used to highlight differences with current task in UI
+            #     "task": task,
+            #     "kind": "root",
+            #     "state": "sleeping",
+            #     "tier": 1,  # starts at tier one to avoid refining nothing
+            #     "ttl": 60,  # 60 minutes by default
+            #     "dataset": [],     # consumed when refining task before start
+            #     # "tips": [],         # consumed during task execution
+            #     "qna": [],
+            #     "trajectory": []
+            # }
             self.graft(task, deps)
             return
         else:
@@ -269,10 +293,11 @@ class Optimus():
         """Stop a running job"""
         if not self.state.job.done():
             self.state.job.cancel()
+            log_internal_event(f"[OPTIMUS] Trying to cancel job.")
             # Let it observe CancelledError and run its own cleanup
             await asyncio.gather(self.state.job, return_exceptions=True)
             self.state.job = None
-            self.state.situation = {}
+            self.state.situation = None
             self.state.tokens = asyncio.Queue()
             self.state.parent = None
             self.state.current = None

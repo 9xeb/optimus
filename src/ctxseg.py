@@ -71,8 +71,9 @@ class RCS(dspy.Module):
         #     tools=self.external_tools
         # )
 
-        self.state.parent = None     # Task focus, used to connect dependencies
+        # self.state.parent = None     # Task focus, used to connect dependencies
         self.awakened_list = []
+        self.previous_plan_size = 0
 
     # def forward(self, task, **kwargs):
     #     """
@@ -93,167 +94,147 @@ class RCS(dspy.Module):
         3. When the root task is done, waits for user review in self.state
         4. If review is not empty, grow a new root task dependent on the previous root task
         """
+        self.previous_plan_size = 0
         self.state.error = None
+        self.state.root = None
+        self.state.parent = None
+        self.state.current = None
+        self.awakened_list = []
         try:
-            # # Reset ephemeral dependencies
-            for existing_task in list(self.state.tasks.keys()):
-                if self.state.tasks[existing_task]["kind"] == "root":
-                    log_internal_event(f"[RCS] Remove ephemeral dependencies of [{existing_task}]")
-                    self.state.tasks[existing_task]["dependencies"] = [
-                        dependency
-                        for dependency in self.state.tasks[existing_task]["dependencies"]
-                        if self.state.tasks.get(dependency) and self.state.tasks[dependency]["kind"] == "root"
-                    ]
-            log_internal_event("[RCS] Remove all ephemeral tasks")
+            # Remove non-root tasks
+            log_internal_event("[RCS] Removing all non-root tasks.")
             self.state.tasks = {
                 key: value
                 for key,value in self.state.tasks.items()
-                if self.state.tasks[key]["kind"] == "root"
+                if self.state.tasks[key].kind == "root"
             }
 
-            # # # # previous_root_tasks = []
             while task:
-                self.awakened_list = []     # reset working memory
-                self.state.trajectory = []
-                # self.state.trajectory = []  # reset trajectory
+                log_internal_event(f"[RCS] Starting recursive agent for [{task}]")
 
-                log_internal_event(f"[RCS] Calling agent for [{task}]")
-                # First, decide to either reuse a task or grow a new one
-                root_tasks = [
-                    title
-                    for title,task in self.state.tasks.items()
-                    if task["kind"] == "root"
-                ]
-                if task in root_tasks:
-                    # Case 1: reuse known task
-                    log_internal_event(f"[RCS] Picking known root task: [{task}]")
-
-                    # Rebuild task's payload
-                    task_payload = Task(
-                        title=task,
-                        task=self.state.tasks[task]["task"],
-                        kind=self.state.tasks[task]["kind"],
-                        # dependencies=self.state.tasks[task]["dependencies"],
-                        # only reuse dependencies that are not expired, unless they are a root task
-                        # # # # dependencies=[
-                        # # # #     dependency
-                        # # # #     for dependency in self.state.tasks[task]["dependencies"]
-                        # # # #     if self.state.tasks[dependency]["kind"] == "root"
-                        # # # #     # if not self.is_task_expired(dependency) or self.state.tasks[dependency]["kind"] == "root"
-                        # # # # ],
-                        ttl=self.state.tasks[task]["ttl"]
-                    )
-
-                    # Refine the task's prompt if tier is zero (examples changed)
-                    # Basically a hybrid optimization with human in the loop
-                    # if self.state.tasks[task]["tier"] == 0:
-                    # # # # if len(
-                    # # # #     self.state.tasks[task]["dataset"] +
-                    # # # #     self.state.tasks[task]["tips"] +
-                    # # # #     self.state.tasks[task]["qna"]
-                    # # # # ) > 0:
-                    # # # #     log_internal_event(f"[RCS] Refining [{task}] with {self.state.tasks[task]["dataset"]+self.state.tasks[task]["tips"]+self.state.tasks[task]["qna"]}.")
-                    # # # #     merge = dspy.ChainOfThought("old_task, updates -> updated_task")
-                    # # # #     merging = merge(old_task=task_payload.task, updates=self.build_examples(task_payload))
-                    # # # #     log_internal_event(f"[RCS] Refined [{task}] is now [{merging.updated_task}]")
-                    # # # #     task_payload.task = merging.updated_task      # override task's prompt
-                    # # # #     # log_internal_event("[RCS] Consuming user tips and agent questions")
-                    # # # #     self.state.tasks[task]["dataset"] = [] # consume examples
-                    # # # #     self.state.tasks[task]["tips"] = []     # consume user tips
-                    # # # #     self.state.tasks[task]["qna"] = []      # consume agent questions
-                else:
-                    # Case 2: create a new root task for unseen problem
-                    # log_error(f"[RCS] Growing new root task: [{task}]")
-                    task_payload = Task(
-                        title=task,
-                        task=task,
-                        kind="root",
-                        # dependencies=[],
-                        # attach to previous root task to allow pivoting
-                        # # # # dependencies=[] if previous_root_task is None else [previous_root_task],
-                        ttl=60
-                    )
-
-                # root tasks have self as parent (to build info coherently)
-                self.state.parent = task_payload
-                self.state.current = task_payload
-                # self.state.metrics.last_action_time = time.time()
-                # self.state.tasks[self.state.parent.title]["trajectory"] = []  # reset trajectory
-                if self.state.tasks[self.state.parent.title].get("report"):
-                    del self.state.tasks[self.state.parent.title]["report"]       # reset report
-                # Second, actually run the task via the recursive agents interface
-                # exploration = await self.agents(
-                #     subtasks=[task_payload]
-                # )
+                # TODO: implement retry vs follow-up (this semi-automates topology updates)
+                # There is always at least one plan (the root plan)
                 exploration = await self.plan(
-                    # title=task_payload.title,
-                    # task=task_payload.task,
-                    # kind=task_payload.kind,
-                    # ttl=task_payload.ttl
-                    # steps=[task_payload],
                     steps=[task],
-                    parallel=False
+                    parallel=False,
+                    pivot=self.state.root is not None and self.state.root.title != task
+                    # splittable=True
                 )
-                self.state.tasks[self.state.parent.title]["tier"] += 1
-
-                # # # # if len(previous_root_tasks) > 0:
-                # # # #     # Attach task to pivot for display purposes
-                # # # #     FIX self.state.tasks[task]["dependencies"] = previous_root_tasks
-                # # # #     INFO FLOW, TAP AND DRAG NODES, OR CLEAN SLATE AND NEW NODE
-
-                # # # # # self.state.tasks[task]["trajectory"] = self.state.trajectory
-                # # # # # Third, trigger a situation and wait for user feedback
-                # # # # self.state.situation = {
-                # # # #     "type": "review",
-                # # # #     "trajectory": self.state.trajectory,
-                # # # #     "task": task
-                # # # # }
-                # # # # log_internal_event(f"[SITUATION] {self.state.situation}")
-                # # # # await self.state.event.wait()
-                # # # # self.state.situation = {}      # clear situation so backend knows
-                # # # # # # # # previous_root_tasks += [task]
-                # # # # # Merge task, trajectory and review
-                # # # # # # # # task = self.state.resolution
-                # # # # if self.state.resolution is not None:
-                # # # #     self.state.tasks[task]["tips"] += [self.state.resolution]
-                # # # #     # Signal that task needs refinement
-                # # # #     self.state.tasks[self.state.parent.title]["tier"] = 0
-                # # # #     # task will retry with user's tips
-                # # # # else:
-                # # # #     # Increase task tier (number of satisfied users)
-                # # # #     self.state.tasks[self.state.parent.title]["tier"] += 1
-                # # # #     task = None             # signal to stop retrying the task
-                # # # # self.state.event.clear()
                 await self.state.tokens.put(None)  # signal end of CtxSeg loop
                 await self.state.actions.put(None) # signal end of CtxSeg loop
                 self.state.parent = None   # reset focus
-                task = None
+
+                # Review situation here
+                self.state.situation = {
+                    "type": "review",
+                    "task": task,
+                    # "output": exploration[0]["report"]
+                }
+                log_internal_event(f"[SITUATION] {self.state.situation}")
+                await self.state.situation_event.wait()
+                self.state.situation_event.clear()  # signal backend
+                self.state.situation = None
+                # Three possible resolutions: stop, retry and follow-up (pivot)
+                if self.state.resolution:
+                    order = self.state.resolution["order"]
+                    message = self.state.resolution["message"]
+                    if order == "pivot":
+                        log_internal_event(f"[RCS] Pivoting from [{self.state.root.title}] to [{message}]")
+                        # To pivot, change task and reset working memory (except root reports)
+                        task = message
+                        # Keep any root task report visible, for chaining
+                        self.awakened_list = [
+                            item
+                            for item in self.awakened_list
+                            if self.state.tasks[item].kind == "root"
+                        ]
+                    elif order == "retry":
+                        log_internal_event(f"[RCS] Retrying [{self.state.root.title}] with new tip: [{message}]")
+                        # To retry, first add memory from user, then reset working memory and keep task as is
+                        self.state.memory.append({
+                            "source": "user",
+                            "task": task,
+                            "timestamp": datetime.datetime.now(datetime.UTC).isoformat(),
+                            "input": task,
+                            "output": message
+                        })
+                        self.awakened_list = []
+                        self.state.root = None,
+                        self.state.parent = None,
+                        self.state.current = None
+                        self.state.error = None
+                        # and try again with new memory from user
+                    elif order == "stop":
+                        log_internal_event(f"[RCS] Stopping at [{self.state.root.title}]")
+                        task = None
+
+            # Update historical memory set and clean up non-root tasks
+            for awakened in self.awakened_list:
+                log_internal_event(f"Putting task [{awakened}] to sleep.")
+                self.state.tasks[awakened].status = "asleep"
+                # log_internal_event(f"Pooling historical memories from [{awakened}].")
+                # # For asking and answering questions about past observations
+                # self.state.historical_memory += [
+                #     item
+                #     for item in self.state.tasks[awakened].memory
+                #     if item not in self.state.historical_memory
+                # ]
+                log_internal_event(f"Cleaning up task [{awakened}].")
+                if self.state.tasks[awakened].kind != "root":
+                    del self.state.tasks[awakened]
+
 
             # Finally, save memories to file
             if self.state.filepath:
                 with open(self.state.filepath, 'w', encoding='utf-8') as f:
                     # f.write(json.dumps({"tasks": self.state.tasks, "qna": self.state.qna}, indent=4))
-                    f.write(json.dumps({"tasks": self.state.tasks}, indent=4))
+                    f.write(
+                        json.dumps(
+                            {
+                                "tasks": [
+                                    {
+                                        "title": task.title,
+                                        "task": task.task,
+                                        "kind": task.kind,
+                                        "imports": [imported.title for imported in task.imports],
+                                        # "memory": task.memory
+                                    }
+                                    for title, task in self.state.tasks.items()
+                                ],
+                                "memory": self.state.memory
+                            }, indent=4))
             log_internal_event(f"[RCS] Saved tasks to file {self.state.filepath}")
 
+            self.state.root = None
+            self.state.parent = None
+            self.state.current = None
+
             # And return last report to caller
-            return dspy.Prediction(report=exploration[0]["report"], dataset=exploration[0]["dataset"])
+            return dspy.Prediction(report=exploration[0]["report"])
         except Exception as e:
             log_error(f"[RCS] Critical aforward error: {e}")
             self.state.error = f"RCS aforward is failing, this is most likely a bug: {e}"
             # all awake tasks to sleep
             for title in self.state.tasks.keys():
-                if self.state.tasks[title]["state"] == "awake":
+                if self.state.tasks[title].status == "awake":
                     log_error(f"[RCS] Forcefully putting task [{title}] to sleep due to critical error")
-                    self.state.tasks[title]["state"] = "failing"
+                    self.state.tasks[title].status = "failing"
             raise e
             # return dspy.Prediction(report="Agents crashed")
+
+    async def step(self, step: str):
+        """
+        Submit a low-level step to solve what you think are the most impending point of the main task.
+        If a step returns unsatisfactory results, think outsidet the box and attempt novel approaches. 
+        """
+        return await self.plan(steps=[step], parallel=False)
 
     # async def plan(self, title: str, task: str, kind: str, ttl: str):
     # TODO: implement parallel flag. Parallel tasks are run, for non-parallel tasks only the first is run
     # async def plan(self, steps: list[Task], parallel: bool):
     # async def plan(self, sequential_steps: list[str] = None, parallel_steps: list[str] = None):
-    async def plan(self, steps: list[str], parallel: bool):
+    # async def plan(self, steps: list[str], parallel: bool, splittable: bool) -> list:
+    async def plan(self, steps: list[str], parallel: bool = False, pivot: bool = False) -> list:
         """
         Submit a plan as a list of low-level steps to solve what you think are the most impending points of the main task.
         The plan will be carried out and a report for each step will be returned.
@@ -261,8 +242,9 @@ class RCS(dspy.Module):
         Steps in a plan can fail if the wording you provided is too complex or the underlying agent made some mistakes.
         In that case, think outside the box and attempt novel approaches through this same interface.
 
-        Declare if all the steps can run in parallel via the `parallel` flag. 
+        Declare if all the steps can run in parallel via the `parallel` flag.
         """
+        # Declare if the steps can be further split into lower-level steps, using the `splittable` flag.
         # If the steps in the plan can be executed in parallel, you must declare it by setting the `parallel` flag to True.
         # Example call:
         #     next_tool_args = {"steps": [{"title": "...", "task": "...", "kind": "...", "ttl": ...}, {"title": ...}, {"title": ...}]}
@@ -277,177 +259,242 @@ class RCS(dspy.Module):
         # subtask = Task(
         #     title=title,
         #     task=task,
-        #     kind="simple" if kind != "root" else kind,
+        #     kind="leaf" if kind != "root" else kind,
         #     ttl=ttl
         # )
 
-        # Reformat agent-friendly steps into program-friendly Tasks
-        steps = [
-            Task(
-                title=step,
-                task=step,
-                kind=self.state.current.kind if self.state.current.task == step else "simple",
-                ttl="60"
-            )
-            for step in steps
-        ]
+        # if splittable and self.previous_plan_size == len(steps):
+        #     # If LLM split N tasks into N tasks, we disable splitting deterministically
+        #     log_internal_event(f"[PLAN] LLM just tried to split a plan of {self.previous_plan_size} tasks into {len(steps)} tasks. Forcefully disable splitting this branch.")
+        #     # return await self.plan(steps=steps, parallel=parallel, splittable=False)
+        #     return await self.plan(steps=steps, splittable=False)
+        # self.previous_plan_size = len(steps)
+
+        if len(steps) == 0:
+            return ["Cannot execute empty plan."]
+
+        # Reformat agent-friendly `steps` into program-friendly `subtasks`
+        subtasks = []
+        for step in steps:
+            if step not in list(self.state.tasks.keys()):
+                if self.state.root is None:
+                    kind="root"
+                else:
+                    # kind="branch" if splittable else "leaf"
+                    kind="leaf" if not pivot else "root"
+                # log_internal_event(f"[PLAN] Creating new subtask [{step}] (kind: {kind}) (root: {self.state.root})")
+                # Create new subtask
+                subtask = Task(
+                    timestamp=datetime.datetime.now(datetime.UTC).isoformat(),
+                    title=step,
+                    task=step,
+                    kind=kind,
+                    # imports=[]
+                    # This treats a special case for direct follow ups by the user from the chat
+                    imports=[self.state.root.title] if (self.state.root.title is not None and kind == "root") else []
+                )
+                self.state.tasks = self.state.tasks | {step: subtask}
+                subtasks.append(subtask)
+            else:
+                log_internal_event(f"[PLAN] Reusing existing subtask [{step}]")
+                # Reuse existing subtask
+                # self.state.tasks[step].parents.append(self.state.current)
+                subtasks.append(self.state.tasks[step])
+
+        if self.state.root is None:
+            self.state.root = subtasks[0]
 
         self.state.error = None # clear errors
         outputs = []
         ghost_outputs = []
 
-        # Plan control: explore vs exploit
-        if not parallel and len(steps) > 1:
-            # Trick the LLM into providing small steps, run them all if parallel, else run only the first one
-            # If plan is not explicitly parallel, only run the first task to mitigate speculating too far away
-            # This increases chance that the first step is a small step when in discovery, and also capitalizes on situations where parallelizing is good (e.g. RCA ten k8s namespaces after discovery without losing track of them)
-            steps = [steps[0]]
-            ghost_outputs += [
-                {"title": step.title} | {
-                    # "report": f"Suspended to allow report review of previous step: {steps[0].title}."
-                    "report": f"Skipped to allow revising the next plan in light of new information from: [{steps[0].title}]."
-                    }
-                for step in steps[1:]
-            ]
+        # # Plan control: explore vs exploit
+        # if not parallel and len(subtasks) > 1:
+        #     # Trick the LLM into providing small steps, run them all if parallel, else run only the first one and prompt to review the rest
+        #     # If plan is not explicitly parallel, only run the first task to mitigate speculating too far away
+        #     # This increases chance that the first step is a small step when in discovery, and also capitalizes on situations where parallelizing is good (e.g. RCA ten k8s namespaces after discovery without losing track of them)
+        #     subtasks = [subtasks[0]]
+        #     ghost_outputs += [
+        #         {"title": step.title} | {
+        #             "report": f"Skipped to allow revising the next plan in light of new information from: [{subtasks[0].title}]."
+        #             }
+        #         for subtask in subtasks[1:]
+        #     ]
 
-
-        for subtask in steps:
-            # Override non-root task type, for now
-            if subtask.kind != "root":
-                subtask.kind = "simple"
-
+        for subtask in subtasks:
             update_action_metrics(state=self.state, action_count=1)
             log_internal_event(f"[AGENTS] Spawned with task: {subtask}")
             try:
-                # After sanity checks, register current tasks as dependencies of parent task
-                if subtask.kind != "root" and self.state.parent is not None:
-                    if subtask.title not in self.state.tasks[self.state.parent.title]["dependencies"]:
-                        log_internal_event(f"[{subtask.title}] becomes dependency of [{self.state.parent.title}]")
-                        self.state.tasks[self.state.parent.title]["dependencies"] += [subtask.title]
+                # # After sanity checks, register current tasks as dependencies of parent task
+                # if self.state.parent is not None:
+                #     if subtask.title not in [child.title for child in self.state.parent.children]:
+                #         log_internal_event(f"[PLAN] Subtask [{subtask.title}] is now a child of [{self.state.parent.title}]")
+                #         self.state.parent.children.append(subtask)
+                #     else:
+                #             log_internal_event(f"[PLAN] Subtask [{subtask.title}] is already a child of [{self.state.parent.title}]")
 
-                # This rebuilds context and runs each task
-                # Ensure sane defaults for new task
-                if not self.state.tasks.get(subtask.title):
-                    self.state.tasks[subtask.title] = {
-                        "dependencies": [],
-                        # "tips": [],
-                        # "dataset": [],
-                        "dataset": [],
-                        "trajectory": []
-                    }
-                self.state.tasks[subtask.title]["trajectory"] = []     # reset trajectory in any case
+                # # if subtask.kind != "root" and self.state.parent is not None:
+                # if subtask.kind != "root":
+                #     if subtask.title not in [child.title for child in self.state.tasks[self.state.parent.title].children]:
+                #         # log_internal_event(f"[{subtask.title}] registered as dependency of [{self.state.parent.title}]")
+                #         if subtask.title not in [child.title for child in self.state.tasks[self.state.parent.title].children]:
+                #             log_internal_event(f"[PLAN] Subtask [{subtask.title}] is now a child of [{self.state.parent.title}]")
+                #             self.state.tasks[self.state.parent.title].children.append(subtask)
+                #         else:
+                #             log_internal_event(f"[PLAN] Subtask [{subtask.title}] is already a child of [{self.state.parent.title}]")
+
+                # # This rebuilds context and runs each task
+                # # Ensure sane defaults for new task
+                # if not self.state.tasks.get(subtask.title):
+                #     self.state.tasks[subtask.title] = {
+                #         "dependencies": [],
+                #         # "tips": [],
+                #         # "dataset": [],
+                #         "dataset": [],
+                #         "trajectory": []
+                #     }
+                # self.state.tasks[subtask.title]["trajectory"] = []     # reset trajectory in any case
 
                 # 0. Attempt a cache hit on previously reported root task dependencies
-                if subtask.kind == "root" and subtask.title != self.state.parent.title and not self.is_task_expired(subtask.title):
-                    log_internal_event(f"Cache hit for [{subtask.title}]")
-                    # Update working memory index
-                    self.awakened_list += [subtask.title]
-                else:
-                    # 1. Recursively refresh shared state for dependencies
-                    if subtask.kind != "simple":
-                        # Only non-simple tasks have meaningful dependencies
-                        log_internal_event(f"[AGENT] Dependencies: {self.state.tasks[subtask.title]["dependencies"]}")
-                        # Fill working memory with root dependencies
-                        for dependency in self.state.tasks[subtask.title]["dependencies"]:
-                            if self.state.tasks[dependency]["kind"] == "root":
-                                await self.plan(
-                                    # steps=[
-                                    #     Task(
-                                    #         title=dependency,
-                                    #         task=self.state.tasks[dependency]["task"],
-                                    #         kind=self.state.tasks[dependency]["kind"],
-                                    #         ttl=self.state.tasks[dependency]["ttl"],
-                                    #     )
-                                    # ],
-                                    steps=[dependency],
-                                    parallel=False
-                                )
+                # if subtask.kind == "root" and subtask.title != self.state.parent.title and not self.is_task_expired(subtask.title):
+                # if subtask.title in self.awakened_list:
+                #     log_internal_event(f"[{subtask.title}] already awakened for this session.")
+                #     continue
+                #     # # Update working memory index
+                #     # self.awakened_list += [subtask.title]
+                # else:
+
+                # If task was not run in the current session, refresh it
+                if subtask.title not in self.awakened_list:
+                    # if subtask.kind != "leaf":
+                    # for child in self.state.tasks[subtask.title].children:
+                    #     log_internal_event(f"[AGENT] Ensuring child [{child.title}] of [{subtask.title}] is renewed.")
+                    #     await self.plan(
+                    #         steps=[child.title],
+                    #         parallel=False,
+                    #         splittable=(child.kind != "leaf")
+                    #     )
+
+                    for imported_task in self.state.tasks[subtask.title].imports:
+                        log_internal_event(f"[AGENT] Importing [{imported_task.title}] to [{subtask.title}].")
+                        await self.plan(
+                            steps=[imported_task.title],
+                            parallel=False,
+                            # splittable=(imported_task.kind != "leaf")
+                        )
 
                     # 2. Route to module according to task's kind and context segmentation policy
-                    if (subtask.kind.lower() in ["simple"]) or not self.context_segmentation:
+                    if (subtask.kind.lower() in ["leaf"]) or not self.context_segmentation:
+                        # log_error(f"[AGENT] Picking leaf agent")
                         module = OAgent(
                             state=self.state,
                             tools=self.external_tools,
                             discovery=True,
-                            dataset=self.state.tasks[subtask.title]["dataset"],
-                            memory=self.state.memory
+                            # working_memory=self.build_procedural_memory() + self.build_episodic_memory(subtask)
                         )
                     else:
                         # agent capable of spawning other agents
-                        # module = OAgent(state=self.state, tools=[dspy.Tool(func=self.plan), dspy.Tool(func=self.plan, name="revise_plan")], discovery=False, dataset=self.state.tasks[subtask.title]["dataset"])
+                        # log_error(f"[AGENT] Picking branch agent")
                         module = OAgent(
                             state=self.state,
-                            tools=[dspy.Tool(func=self.plan)],
+                            # tools=[dspy.Tool(func=self.plan)],
+                            tools=[dspy.Tool(func=self.step)],
                             discovery=False,
-                            dataset=self.state.tasks[subtask.title]["dataset"],
-                            memory=self.state.memory
+                            escalation=True
+                            # working_memory=self.build_procedural_memory() + self.build_episodic_memory(subtask)
                         )
                         await self.state.actions.put({"task": subtask.title, "data": "Breaking down the task..."})
-                    log_internal_event(f"Awakened list: {self.awakened_list}")
+                    log_internal_event(f"List of awakened tasks for this session: {self.awakened_list}")
 
                     # 3. Build up info for RAG (includes working memory)
-                    # info = self.build_tips(task) + self.build_working_memory(task)
-                    # # # # info = self.build_working_memory(subtask)
+                    # info = self.build_tips(task) + self.build_episodic_memory(task)
+                    # # # # info = self.build_episodic_memory(subtask)
 
                     # 4. Run task
                     log_internal_event(f"[RCS] Running task")
                     try:
                         # Wake up task
-                        self.state.tasks[subtask.title] = self.state.tasks[subtask.title] | {
-                            "kind": subtask.kind,
-                            "old_task": subtask.task,
-                            "task": subtask.task,
-                            "ttl": subtask.ttl,
-                            "state": "awake",
-                            "trajectory": []    # reset trajectory
-                        }
+                        self.state.tasks[subtask.title].status = "awake"
+                        # self.state.tasks[subtask.title] = self.state.tasks[subtask.title] | {
+                        #     "kind": subtask.kind,
+                        #     "old_task": subtask.task,
+                        #     "task": subtask.task,
+                        #     "ttl": subtask.ttl,
+                        #     "state": "awake",
+                        #     "trajectory": []    # reset trajectory
+                        # }
 
-                        if subtask.kind in ["complex", "root"]:
-                            # If task is not simple, sub-tasks can spawn, so we switch parent
-                            previous = self.state.parent
-                            self.state.parent = subtask       # switch parent
 
-                        await self.state.actions.put({"task": subtask.title, "data": "Getting some context..."})
+                        # # Cursor management - going down
+                        # parent = self.state.parent
+                        # if subtask.kind != "leaf":
+                        #     # Restore focus to parent root task
+                        #     log_internal_event(f"[RCS] Parent going from [{self.state.parent}] to [{self.state.current}]")
+                        #     self.state.parent = self.state.current
+                        #     # self.state.parent = previous   # restore previous focus
+                        # log_internal_event(f"[RCS] Current going from [{self.state.current}] to [{subtask}]")
+                        # self.state.current = subtask
+
+                        # # if subtask.kind in ["complex", "root"]:
+                        # if subtask.kind != "leaf":
+                        #     # If task is not simple, sub-tasks can spawn, so we switch parent
+                        #     previous = self.state.parent
+                        #     self.state.parent = subtask       # switch parent
+
+                        # await self.state.actions.put({"task": subtask.title, "data": "Getting some context..."})
+                        # Move cursor to subtask
+                        self.state.current = subtask
+                        # Reset memory for subtask
+                        self.state.current.memory = self.state.memory
+                        # Refresh timestamp for subtask
+                        self.state.current.timestamp = datetime.datetime.now(datetime.UTC).isoformat()
                         # Start the actual ReAct loop
                         execution = await self.recurse(
                             module=module,
                             task=subtask,
                             # info=info
                         )
-                        if subtask.kind in ["complex", "root"]:
-                            # Restore focus to parent root task
-                            log_internal_event(f"[RCS] Restoring parent from [{subtask}] to [{previous}]")
-                            self.state.parent = previous   # restore previous focus
 
-                        # 5. Update shared state and put task to sleep
+                        # # Cursor management - going up
+                        # log_internal_event(f"[RCS] Current going from [{self.state.current}] to [{self.state.parent}]")
+                        # self.state.current = self.state.parent
+                        # log_internal_event(f"[RCS] Parent going from [{self.state.parent}] to [{parent}]")
+                        # self.state.parent = parent
+
+                        # 5. Update task state and put task to sleep
                         log_internal_event(f"Putting [{subtask.title}] back to sleep.")
-                        # self.state.discovered_tools = []    # clear list of discovered tools
-                        self.state.tasks[subtask.title] = self.state.tasks[subtask.title] | {
-                            "state": "sleeping",
-                            "report": execution.final_answer,
-                            "timestamp": datetime.datetime.now(datetime.UTC).isoformat()
-                        }
+                        self.state.tasks[subtask.title].status = "sleeping"
+                        self.state.tasks[subtask.title].output = execution.report
+                        # self.state.tasks[subtask.title].timestamp = datetime.datetime.now(datetime.UTC).isoformat()
+                        # Update working memory index
+                        self.awakened_list += [subtask.title]
+
+                        # # self.state.discovered_tools = []    # clear list of discovered tools
+                        # self.state.tasks[subtask.title] = self.state.tasks[subtask.title] | {
+                        #     "state": "sleeping",
+                        #     "report": execution.report,
+                        #     "timestamp": datetime.datetime.now(datetime.UTC).isoformat()
+                        # }
                         # if self.is_task_expired(subtask.title):
                         #     # Update timestamp if cache expired
                         #     self.state.tasks[subtask.title]["timestamp"] = datetime.datetime.now(datetime.UTC).isoformat()
 
-                        # Update working memory index
-                        self.awakened_list += [subtask.title]
 
                         # outputs += [
                         #     {"title": subtask.title} | self.state.tasks[subtask.title]
                         # ]
                         outputs += [
                             {
-                                "title": subtask.title,
-                                "report": self.state.tasks[subtask.title]["report"],
-                                "dataset": self.state.tasks[subtask.title]["dataset"],
-                                "timestamp": self.state.tasks[subtask.title]["timestamp"]
+                                "step": subtask.title,
+                                "report": self.state.tasks[subtask.title].output,
                             }
                         ]
                     except (dspy.LMError, dspy.AdapterParseError) as e:
                         log_error(f"[AGENTS] [{subtask}] ERROR: {e}")
-                        self.state.tasks[subtask.title] = self.state.tasks[subtask.title] | {"state": "failing"}
+                        self.state.tasks[subtask.title].status = "failing"
+                        # self.state.tasks[subtask.title] = self.state.tasks[subtask.title] | {"state": "failing"}
+                else:
+                    log_internal_event(f"[PLAN] Subtask [{subtask.title}] was already awakened in the current session.")
             except Exception as e:
                 log_error(f"[AGENTS] Critical error: {e}")
                 self.state.error = f"Agents are failing, this is most likely a bug: {e}"
@@ -463,94 +510,90 @@ class RCS(dspy.Module):
         Return:
             a report on the task
         """
-        prediction = dspy.Prediction(final_answer="Agent was unable to complete the task.", dataset=[], memory=[])
+        prediction = dspy.Prediction(report="Agent was unable to complete the task.", working_memory=[], memory=[])
         with dspy.utils.usage_tracker.track_usage() as usage_tracker:
             try:
 
-                self.state.current = task
-
-                # # Pre self-learn
-                # if self.state.current.kind == "root":
-                #     await self_learn(state=self.state, tasks=[self.state.current])
-                # else:
-                #     await self_learn(state=self.state, tasks=[self.state.current, self.state.parent])
-
+                # # parent = self.state.parent
+                # self.state.current = task
                 log_payload = {"task": task}
                 log_internal_event(f"[RECURSE] {json.dumps(log_payload, indent=4, default=str)}")
+
+                # # log_error(f"[RECURSE] (parent: [{self.state.parent.title if self.state.parent is not None else None}]) (current: [{self.state.current.title}])")
+
+                # # Reset memory for task
+                # # self.state.current.memory = self.build_procedural_memory() + self.build_episodic_memory(task)
+                # self.state.current.memory = self.state.memory
+                
+                # # Begin `steering` situation
+                # self.state.situation = {
+                #     "type": "steering",
+                #     "root": self.state.root.title,
+                #     "task": self.state.current.title,
+                #     "memory": self.state.current.memory,
+                # }
+
                 # Stream tokens to specified asyncio queue
                 prediction = await stream_dspy_program(
                     state=self.state,
                     queues=[self.state.tokens],
                     module=module,
                     task=task,
-                    extra_dataset=self.build_working_memory(task),
+                    # episodic_memory=self.build_episodic_memory(task)
+                    working_memory=self.state.current.memory
+                    # working_memory=self.state.memory
                 )
+                self.state.memory.append({
+                    "task": task.title,
+                    "source": "agent",
+                    "timestamp": datetime.datetime.now(datetime.UTC).isoformat(),
+                    "input": task.task,
+                    "output": prediction.report,
+                    # "user_review": TO BE ADDED HERE AFTER ADDITION (memories become immutable for the first time here)
+                })
+
                 # Update visible report
                 log_internal_event(f"[RECURSE] Storing report for [{task.title}] in shared state.")
-                self.state.tasks[self.state.current.title]["report"] = prediction.final_answer
-                # # Propagate dataset for self-learning
-                # log_internal_event(f"[RECURSE] Propagating dataset for [{task.title}].")
-                # for incoming in prediction.dataset:
-                #     if incoming["name"] not in [present["name"] for present in self.state.tasks[self.state.current.title]["dataset"]]:
-                #         self.state.tasks[self.state.current.title]["dataset"] += [incoming]
-                #     if incoming["name"] not in [present["name"] for present in self.state.tasks[self.state.parent.title]["dataset"]]:
-                #         self.state.tasks[self.state.parent.title]["dataset"] += [incoming]
-                # # self.state.tasks[self.state.current.title]["dataset"] += prediction.dataset
-                # # self.state.tasks[self.state.parent.title]["dataset"] += prediction.dataset
-                # log_internal_event(f"[RECURSE] Propagated dataset for [{task.title}].")
+                self.state.tasks[self.state.current.title].output = prediction.report
 
-                # # Post self-learn
-                # if self.state.current.kind == "root":
-                #     await self_learn(state=self.state, tasks=[self.state.current])
-                # else:
-                #     await self_learn(state=self.state, tasks=[self.state.current, self.state.parent])
+                # # Review if root task
+                # if self.state.current == self.state.root:
+                #     log_internal_event(f"[RECURSE] Waiting for review of root task: [{self.state.current.title}]")
+                #     await self.state.situation_event.wait()
+                #     self.state.situation_event.clear()  # signal backend
 
-                # If agent declares failure, escalate, otherwise go for a normal report review
-                # if prediction.failure:
-                #     await self.escalate(questions=[prediction.final_answer])
-                #     retries = 3     # reset retries
-                #     raise dspy.LMError(message="LLM declared task failure, retrying.")
-                # else:
-                if self.state.current.kind == "root":
-                    log_internal_event(f"[RECURSE] Asking for a review of root task: [{self.state.current.title}]")
-                    self.state.situation = {
-                        "type": "review",
-                        "trajectory": self.state.tasks[self.state.current.title]["trajectory"],
-                        "task": task.title
-                    }
-                    log_internal_event(f"[SITUATION] {self.state.situation}")
-                    await self.state.situation_event.wait()
-                    self.state.situation = {}           # clear situation so backend knows
-                    self.state.situation_event.clear()  # signal backend
-                    if self.state.resolution:
-                        log_internal_event(f"[RECURSE] Storing user task review: [{self.state.resolution}] in dataset.")
-                        # self.state.tasks[self.state.current.title]["task"]  OLLARE - store as user message not tool call
-                        self.state.tasks[self.state.current.title]["dataset"] += [
-                            {"input": self.state.tasks[self.state.current.title]["report"], "output": self.state.resolution, "persistent": True}
-                        ]
-                        # self.state.tasks[self.state.current.title]["dataset"] += [
-                        #     {
-                        #         "tool_calls": {
-                        #             "tool_calls": [
-                        #                 {
-                        #                     # IDs contain goal and name, outputs are stored elsewhere
-                        #                     # So items in trajectory can be reused while changing their outputs
-                        #                     "id": json.dumps({"goal": f"Review task: [{task.title}].", "name": prediction.final_answer}),
-                        #                     "name": prediction.final_answer,
-                        #                 }
-                        #             ],
-                        #             "tool_call_results": [
-                        #                 {
-                        #                     "call_id": json.dumps({"goal": f"Review task: [{task.title}].", "name": prediction.final_answer}),
-                        #                     "name": prediction.final_answer,
-                        #                     "value": self.state.resolution,
-                        #                     "is_error": True
-                        #                 }                                        
-                        #             ]
-                        #         }
-                        #     }
-                        # ]
-                        raise dspy.LMError(message="User was not satisfied, retrying.")
+                #     # Check if last message is a user review
+                #     if len(self.state.memory) > 1 and self.state.memory[-1]["source"] == "user":
+                #         raise dspy.LMError(message="User had something to say, keep agent running.")
+
+                #     # original_situation = self.state.situation.copy()    # shallow copy, references to memories are still shared
+                #     # self.state.situation = {
+                #     #     "type": "review",
+                #     #     "memories": {
+                #     #         awakened: self.state.tasks[awakened].memory
+                #     #         for awakened in self.awakened_list
+                #     #     },
+                #     #     "task": task.title,
+                #     #     "output": prediction.report
+                #     # }
+
+                #     # log_internal_event(f"[SITUATION] {self.state.situation}")
+                #     # await self.state.situation_event.wait()
+                #     # self.state.situation = original_situation       # clear situation so backend knows
+                #     # self.state.situation_event.clear()  # signal backend
+                #     # if self.state.resolution:
+                #     #     log_internal_event(f"[RECURSE] Storing user task review: [{self.state.resolution}] in memory.")
+                #     #     self.state.current.memory += [
+                #     #         {
+                #     #             "task": self.state.current.title,
+                #     #             "source": "directive",
+                #     #             "timestamp": datetime.datetime.now(datetime.UTC).isoformat(),
+                #     #             "input": self.state.current.output,
+                #     #             "output": self.state.resolution,
+                #     #             "procedural": True
+                #     #         }
+                #     #     ]
+                #     #     raise dspy.LMError(message="User was not satisfied, retrying.")
 
             except (dspy.LMError, dspy.AdapterParseError) as e:
                 log_error(f"DSPy LM Error: {e}")
@@ -558,19 +601,19 @@ class RCS(dspy.Module):
                 # Retry a bunch of times (LLM backend might be flaky)
                 if retries > 0:
                     await asyncio.sleep(3)
-                    self.state.tasks[task.title]["trajectory"] = [] # reset trajectory
+                    # self.state.tasks[task.title]["trajectory"] = [] # reset trajectory
                     # Retry failing agents
                     prediction = await self.recurse(
                         module=module,
                         task=task,
-                        # info=self.build_info(task.kind), # rebuild info after qna update
-                        # info=self.build_tips(task.kind) + self.build_working_memory(task.kind), # rebuild info after qna update
-                        # info=self.build_working_memory(task), # rebuild working memory
                         retries=retries-1,
                     )
+                else:
+                    # Try to recover from failing agent (typically we get here after repeated context overflows)
+                    prediction = dspy.Prediction(report=f"The step ({task.task}) was unable to complete because it is too complex.")
 
-        # self.state.tasks[task.title]["dataset"] += prediction.dataset
-        log_error(f"[RCS] Memory is: {json.dumps(self.state.memory, indent=4)}")
+        # # Restore parent, going up
+        # self.state.current = parent
         return prediction
 
     # async def escalate(self, questions: list[str]):
@@ -593,7 +636,7 @@ class RCS(dspy.Module):
     #             # Update examples dataset
     #             # self.state.qna[question] = {"kind": self.state.current.kind, "content": "User: "+answer}
     #             # self.state.qna[question] = {"title": self.state.current.title, "content": "User: "+answer}
-    #             self.state.tasks[self.state.parent.title]["dataset"] += [
+    #             self.state.tasks[self.state.parent.title].memory += [
     #                 json.dumps({
     #                     "question": question,
     #                     "answer": "User: "+answer
@@ -602,7 +645,7 @@ class RCS(dspy.Module):
     #             # Signal that task needs refinement
     #             self.state.tasks[self.state.parent.title]["tier"] = 0
     #             # log_internal_event(f"[RCS] {self.state.qna}")
-    #             log_internal_event(f"[RCS] Updated QnA for [{self.state.current.title}]: {self.state.tasks[self.state.parent.title]["dataset"]}")
+    #             log_internal_event(f"[RCS] Updated QnA for [{self.state.current.title}]: {self.state.tasks[self.state.parent.title].memory}")
     #             answers += [{"question": question, "answer": answer}]
     #     except Exception as e:
     #         log_error(f"User error: {e}")
@@ -610,17 +653,36 @@ class RCS(dspy.Module):
     #         raise e
     #     return answers
 
-    def build_working_memory(self, task: Task):
+    def build_procedural_memory(self):
+        """Recursively crawl the tree and build the procedural memory"""
+        # Root memory also contains fragments of episodes (historical), but the automation only propagates the procedural
+        # episode fragments are treated elsewhere to ask questions such as ("what was seen 10 years ago?")
+        # we lose the actual trajectory of each run, but that's ok because sticking exactly to previous trajectories can propagate hallucinations
+        # these systems are non-deterministic, so let's stop treating them as if they were not. Rigid structures are there only to amplify hallucinations.
+        # btw humans are non-deterministic too, so agents do have a chance
+        return [memory for memory in self.state.root.memory if memory.get("procedural")]
+
+        # procedural_memory = [
+        #     memory
+        #     for memory in task.memory
+        #     if memory["procedural"]
+        # ]
+        # for child in task.children:
+        #     procedural_memory += self.build_procedural_memory(task=child)
+        # return procedural_memory
+
+    def build_episodic_memory(self, task: Task):
         """
-        Rebuild working memory for agent, in dspy.History compatible format.
-        Combines the dataset, previous sub-agent reports and current time.
+        Rebuild episodic memory for agent, in dspy.History compatible format.
+        Combines previous sub-agent reports and current time.
         """
         log_internal_event(f"[RCS] Rebuilding working memory for RAG of task [{task.title}]")
+        timestamp = datetime.datetime.now(datetime.UTC).isoformat()
         info = [
-            {"input": "current_time", "output": str(datetime.datetime.now(datetime.UTC).isoformat())}
+            {"task": task.title, "source": "observation", "timestamp": timestamp, "input": "current_time", "output": timestamp}
         ]
         info += [
-            {"input": awakened, "output": self.state.tasks[awakened].get("report")}
+            {"task": task.title, "source": "observation", "timestamp": self.state.tasks[awakened].timestamp, "input": awakened, "output": self.state.tasks[awakened].output}
             for awakened in self.awakened_list
         ]
         # info = [
@@ -669,28 +731,28 @@ class RCS(dspy.Module):
         #             }
         #         }
         #     ]
-        # info += self.state.tasks[self.state.parent.title]["dataset"]        # import dataset from parent
-        log_internal_event(f"[RCS] Working memory: {json.dumps(info, indent=4)}")
+        # info += self.state.tasks[self.state.parent.title].memory        # import dataset from parent
+        log_internal_event(f"[RCS] Episodic memory: {json.dumps(info, indent=4)}")
         return info
 
-    def is_task_expired(self, title: str):
-        """Tell if a task is expired"""
-        log_internal_event(f"[RCS] Expiration check for {title}")
-        if self.state.tasks.get(title) and self.state.tasks[title].get("report") and self.state.tasks[title].get("timestamp"):
-            # Determine expiration time of cached report
-            expiration_time = (
-                datetime.datetime.fromisoformat(self.state.tasks[title]["timestamp"]) +
-                datetime.timedelta(minutes=self.state.tasks[title]["ttl"])
-            )
-            # If current date is not yet past expiration time, cache is valid and report generation is skipped for this turn
-            if datetime.datetime.now(datetime.UTC) <= expiration_time:
-                log_internal_event(f"[AGENTS] Cached [{title}] within TTL")
-                return False
-            else:
-                log_internal_event(f"[AGENTS] Cached [{title}] TTL expired")
-                return True
-        else:
-            return True
+    # def is_task_expired(self, title: str):
+    #     """Tell if a task is expired"""
+    #     log_internal_event(f"[RCS] Expiration check for {title}")
+    #     if self.state.tasks.get(title) and self.state.tasks[title].get("report") and self.state.tasks[title].get("timestamp"):
+    #         # Determine expiration time of cached report
+    #         expiration_time = (
+    #             datetime.datetime.fromisoformat(self.state.tasks[title]["timestamp"]) +
+    #             datetime.timedelta(minutes=self.state.tasks[title]["ttl"])
+    #         )
+    #         # If current date is not yet past expiration time, cache is valid and report generation is skipped for this turn
+    #         if datetime.datetime.now(datetime.UTC) <= expiration_time:
+    #             log_internal_event(f"[AGENTS] Cached [{title}] within TTL")
+    #             return False
+    #         else:
+    #             log_internal_event(f"[AGENTS] Cached [{title}] TTL expired")
+    #             return True
+    #     else:
+    #         return True
 
     # def chat(self):
     #     """

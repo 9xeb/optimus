@@ -1,5 +1,6 @@
 import asyncio
 import argparse
+import datetime
 from dataclasses import dataclass
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
@@ -55,7 +56,7 @@ async def run_task(name: str):
     if optimus.state.job is not None and not optimus.state.job.done():
         # For now, only one concurrent root task is allowed
         raise HTTPException(status_code=409, detail=f"Busy with task: [{optimus.state.parent.title}]")
-    elif any([task["state"] == "consolidating" for title,task in optimus.state.tasks.items()]):
+    elif any([task.status == "consolidating" for title,task in optimus.state.tasks.items()]):
     # optimus.state.tasks.get(name) and optimus.state.tasks[name]["state"] == "sleeping":
         raise HTTPException(status_code=409, detail="Busy consolidating tasks.")
     else:
@@ -151,40 +152,156 @@ async def stream_tokens():
 
 
 @app.get("/tasks")
-async def tasks_page():
-    """Get tasks network"""
+async def engine_metadata():
+    """Get engine metadata"""
     return {
-        "tasks": optimus.state.tasks,
+        # "session": optimus.state.session,
+        "tasks": [
+            {
+                "timestamp": task.timestamp,
+                "title": task.title,
+                "task": task.task,
+                "kind": task.kind,
+                "status": task.status,
+                "imports": [imported_task.title for imported_task in task.imports],
+                "has_output": task.output is not None,
+                "output": task.output,
+                # "memory_count": len(task.memory)
+            }
+            for title, task in optimus.state.tasks.items()
+        ],
+        "root": optimus.state.root.title if optimus.state.root is not None else None,
         "paused": optimus.state.paused,
-        "situation": optimus.state.situation,
+        # "situation": optimus.state.situation,
         "error": optimus.state.error,
         "metrics": optimus.state.metrics
     }
 
-@app.post("/review")
-async def review_situation(review: dict):
-    """Review situation and provide an optional feedback"""
-    if (
-        optimus.state.situation.get("type") in
-        ["task-proposal", "tool-approval", "question", "review"]
-    ):
-        optimus.state.resolution = review.get("review")
-        optimus.state.situation_event.set()
+# @app.get("/tasks/{title}")
+# async def tasks_preview(title: str):
+#     """Get tasks preview"""
+#     if optimus.state.tasks.get(title) is None:
+#         raise HTTPException(status_code=404, detail=f"Task [{title}] does not exist.")
+#     task = optimus.state.tasks[title]
+#     return {
+#         "title": task.title,
+#         "task": task.task,
+#         "kind": task.kind,
+#         "status": task.status,
+#         "timestamp": task.timestamp,
+#         "output": task.output,
+#         "memory": task.memory[-50:],
+#         "imports": [imported_task.title for imported_task in task.imports]
+#     }
+
+# @app.get("/tasks/{title}/memory")
+# async def tasks_dump(title: str):
+#     """Get tasks dump"""
+#     if optimus.state.tasks.get(title) is None:
+#         raise HTTPException(status_code=404, detail=f"Task [{title}] does not exist.")
+#     task = optimus.state.tasks[title]
+#     return {
+#         "title": task.title,
+#         "task": task.task,
+#         "kind": task.kind,
+#         "state": task.status,
+#         "timestamp": task.timestamp,
+#         "output": task.output,
+#         "memory": task.memory,
+#         "imports": [imported_task.title for imported_task in task.imports]
+#     }
+
+
+# @app.post("/review")
+# async def review_situation(review: dict):
+@app.post("/chat")
+async def send_message(message: dict):
+    """Route a user message according to the current state of the optimus engine"""
+
+    # 1. If there's a situation going on, resolve it
+    if optimus.state.situation is not None:
+        if (
+            optimus.state.situation.get("type") in
+            ["tool-approval", "question"]
+        ):
+            optimus.state.resolution = message.get("message")
+            # signal any coroutines awaiting on this
+            optimus.state.situation_event.set()
+        elif optimus.state.situation.get("type") == "review":
+            if message.get("message") and message.get("order") and message["order"] in ["stop", "retry", "pivot"]:
+                optimus.state.resolution = message
+                optimus.state.situation_event.set()
+            else:
+                raise HTTPException(status_code=403, detail='Review needs {"message": "...", "order": "stop|pivot|retry"},')
+    elif message.get("message") is not None:
+        user_message = message.get("message")
+        # 2. If there's a task running, append memory with user remarks (steering)
+        if optimus.state.job is not None and not optimus.state.job.done():
+            optimus.state.memory.append({
+                "task": optimus.state.current.title,
+                "timestamp": datetime.datetime.now(datetime.UTC).isoformat(),
+                "source": "user",    # used when applying mask to working memory
+                "input": optimus.state.current.task,
+                "output": user_message,
+                "procedural": True
+            })
+        # 3. If the engine is idle, start a new job
+        else:
+            optimus.state.job = asyncio.create_task(optimus.reap(user_message))
+
+    # # # # if (
+    # # # #     optimus.state.situation.get("type") in
+    # # # #     ["tool-approval", "question", "review"]
+    # # # # ):
+    # # # #     optimus.state.resolution = review.get("review")
+    # # # #     optimus.state.situation_event.set()
+    # # # # else:
+    # # # #     # If there are no pending situation, review trigger an instruction update and a task restart
+    # # # #     # This is called steering
+    # # # #     log_internal_event(f"[BACKEND] No pending situations, steering agents with: [{review.get('review')}].")
+    # # # #     # 1. Stop current job
+    # # # #     # await cancel_tasks()
+    # # # #     # await optimus.stop()
+    # # # #     # 2. Refine parent task and current task
+    # # # #     await optimus.grow(new_examples=[review.get("review")])
+    # # # #     # await optimus.grow(task=optimus.state.parent, new_examples=[review.get("review")])
+    # # # #     # await optimus.grow(task=optimus.state.current, new_examples=[review.get("review")])
+    # # # #     # 3. Re-run task
+    # # # #     # return await run_task(name=root_task)
+    # # # #     # optimus.state.tasks[optimus.state.parent.title]["tips"] += [
+    # # # #     #     review.get("review")
+    # # # #     # ]
+
+@app.get("/chat")
+async def chat():
+    """Apply a memory mask that emulates a chat"""
+    if optimus.state.root is not None:
+        messages = [
+            {
+                "timestamp": item["timestamp"],
+                "role": item["source"],
+                "content": item["input"] if item.get("source") == "world" else item["output"]
+                # "content": f"# {item["input"]} if item.get("source") == "world" else item["output"]
+            }
+            for item in optimus.state.memory
+            if (
+                # memories after current root has started
+                datetime.datetime.fromisoformat(item.get("timestamp")) >= datetime.datetime.fromisoformat(optimus.state.root.timestamp)
+                # only observations, reports and user reviews
+                and item.get("source") in ["agent", "world", "user"]
+            )
+        ]
+        if optimus.state.situation is not None:
+            # Append situation to current messages
+            messages.append({
+                "role": "situation",
+                "content": optimus.state.situation
+            })
     else:
-        # If there are no pending situation, review trigger an instruction update and a task restart
-        # This is called steering
-        log_internal_event(f"[BACKEND] No pending situations, steering agents with: [{review.get('review')}].")
-        # 1. Stop current job
-        # await cancel_tasks()
-        # await optimus.stop()
-        # 2. Refine parent task and current task
-        await optimus.grow(task=optimus.state.parent, new_examples=[review.get("review")])
-        await optimus.grow(task=optimus.state.current, new_examples=[review.get("review")])
-        # 3. Re-run task
-        # return await run_task(name=root_task)
-        # optimus.state.tasks[optimus.state.parent.title]["tips"] += [
-        #     review.get("review")
-        # ]
+        messages = []
+    return {
+        "messages": messages
+    }
 
 # @app.get("/", response_class=HTMLResponse)
 # async def home_page():

@@ -6,12 +6,12 @@
 <meta name="theme-color" content="#070b12"/>
 <link rel="icon" type="image/svg+xml" href="assets/favicon.svg"/>
 <title>Optimus Console</title>
-<link rel="stylesheet" href="assets/css/console.css?v=4">
+<link rel="stylesheet" href="assets/css/console.css?v=23"/>
 </head>
 <body>
-<div id="app">
+<div id="app" class="focus-topology">
   <header id="topbar">
-    <div class="brand" id="brand" role="button" tabindex="0" aria-label="All roots">
+    <div class="brand" id="brand" role="button" tabindex="0" aria-label="Optimus console">
       <svg class="brand-mark" viewBox="0 0 28 28" aria-hidden="true" focusable="false">
         <path class="brand-ring" d="M14.59 18.70 A8.5 8.5 0 1 1 18.70 14.59"/>
         <circle class="brand-core" cx="11" cy="11" r="3.5"/>
@@ -39,6 +39,7 @@
     </span>
     <span id="token-tape" class="token-tape" aria-hidden="true"><span id="token-tape-text"></span></span>
     <div class="topbar-actions">
+      <button id="engine-pause" class="btn tiny ghost" type="button" aria-disabled="true" aria-label="Pause the engine: Nothing is running" title="Nothing is running">Pause</button>
       <button id="stop-all" class="btn tiny ghost danger" type="button" aria-haspopup="dialog" aria-expanded="false" aria-disabled="true" aria-label="Stop all tasks: Nothing is running" title="Nothing is running">
         <span class="stop-label-full">Stop all</span>
         <span class="stop-label-short">Stop</span>
@@ -60,119 +61,156 @@
 
   <div id="engine-error" class="hidden" role="alert" aria-live="assertive"></div>
 
-  <main id="stage">
-    <div id="map-pane">
-      <svg id="graph" tabindex="-1" aria-label="Task map"></svg>
-      <div id="task-form" class="hidden" role="dialog" aria-modal="false" aria-labelledby="task-form-title">
-        <p id="task-form-title">New task</p>
-        <label for="task-form-input">Title</label>
-        <input id="task-form-input" type="text" autocomplete="off" spellcheck="false"/>
-        <div id="task-form-deps"></div>
-        <div id="task-form-error" class="hidden" role="alert"></div>
-        <div class="form-actions">
-          <button id="task-form-cancel" class="btn tiny" type="button">Cancel</button>
-          <button id="task-form-submit" class="btn tiny primary" type="button">Create</button>
-        </div>
-      </div>
-      <div id="link-box" class="hidden" role="dialog" aria-modal="false" aria-labelledby="link-box-title">
-        <p id="link-box-title">Link dependency</p>
-        <input id="link-input" type="text" autocomplete="off" spellcheck="false"/>
-        <div id="link-suggest" role="listbox" aria-label="Tasks"></div>
-        <div id="link-hint"></div>
-        <div id="link-error" class="hidden" role="alert"></div>
-        <div class="form-actions">
-          <button id="link-cancel" class="btn tiny" type="button">Cancel</button>
-        </div>
-      </div>
-      <div id="map-toast" class="hidden" role="status" aria-live="polite"></div>
-      <div id="delete-popover" class="hidden" role="dialog" aria-modal="false" aria-labelledby="delete-popover-title" aria-describedby="delete-popover-body">
-        <p id="delete-popover-title">Delete this task?</p>
-        <p id="delete-popover-body">Tasks that depend on it are removed too.</p>
-        <div id="delete-popover-error" class="hidden" role="alert"></div>
-        <div class="delete-confirm-actions">
-          <button id="delete-popover-cancel" class="btn tiny" type="button">Cancel</button>
-          <button id="delete-popover-yes" class="btn tiny danger" type="button">Delete</button>
-        </div>
-      </div>
-      <div id="run-popover" class="hidden" role="dialog" aria-modal="false" aria-labelledby="run-popover-title" aria-describedby="run-popover-hint">
-        <p id="run-popover-title">Run task</p>
-        <label for="run-popover-tip">Tip for the next run</label>
-        <textarea id="run-popover-tip" rows="4" spellcheck="true"></textarea>
-        <p id="run-popover-hint">Optional · Enter to run · Shift+Enter for a new line</p>
-        <div id="run-popover-error" class="hidden" role="alert"></div>
-        <div class="delete-confirm-actions">
-          <button id="run-popover-cancel" class="btn tiny" type="button">Cancel</button>
-          <button id="run-popover-submit" class="btn tiny primary" type="button">Run</button>
-        </div>
-      </div>
-      <button id="breadcrumb" class="hidden" type="button" title="Back to overview"></button>
-      <div id="findbar" class="hidden">
-        <input id="find-input" type="text" placeholder="Find tasks..." autocomplete="off"/>
-        <span id="find-count"></span>
-        <button id="find-prev" class="btn tiny" type="button">↑</button>
-        <button id="find-next" class="btn tiny" type="button">↓</button>
-        <button id="find-close" class="btn tiny" type="button">✕</button>
-      </div>
-      <div id="map-empty" class="hidden">
-        <h2>Click anywhere to create a task</h2>
-        <p>Hold a node and drag to link dependencies, or drag to empty space to create a dependent task.</p>
-      </div>
-    </div>
-
-    <aside id="inspector" aria-label="Task detail" aria-hidden="true" inert>
-      <div id="inspector-inner">
-        <header id="inspector-head">
-          <h2 id="inspector-title" tabindex="-1"></h2>
-          <button id="inspector-close" type="button" aria-label="Close detail">✕</button>
-        </header>
-        <div id="inspector-run-panel" class="inspector-panel" aria-label="Task detail"></div>
-        <div id="inspector-steer" class="hidden" role="group" aria-labelledby="inspector-steer-label">
-          <label id="inspector-steer-label" class="inspector-label" for="inspector-steer-input">Steer the running task</label>
-          <textarea id="inspector-steer-input" rows="2" spellcheck="true" placeholder="Tell the running task something it should know…"></textarea>
-          <div id="inspector-steer-foot">
-            <span id="inspector-steer-status" role="status" aria-live="polite"></span>
-            <button id="inspector-steer-submit" class="btn tiny primary" type="button" aria-disabled="true" title="Type a steer first">Steer</button>
+  <div id="body">
+    <section id="topology-pane" aria-label="Topology">
+      <section id="map-pane" aria-label="Root map">
+        <div id="map-toolbar">
+          <span class="map-title">ROOTS</span>
+          <span id="map-status" role="status" aria-live="polite"></span>
+          <div class="map-actions">
+            <button id="map-chat" class="btn tiny ghost" type="button" data-keep-pane aria-expanded="false" aria-controls="chat-panel" title="Focus chat">Chat <span id="map-chat-badge" class="chat-badge hidden">!</span></button>
+            <button id="map-active" class="btn tiny ghost hidden" type="button" title="Open the active root">◎ Active</button>
+            <button id="map-expand" class="btn tiny ghost" type="button" aria-pressed="false">Expand</button>
+            <button id="map-add" class="btn tiny ghost" type="button">+ root</button>
           </div>
         </div>
-      </div>
-    </aside>
+        <div id="map-view">
+          <svg id="graph" tabindex="-1" aria-label="Root map"></svg>
+          <div id="map-empty" class="hidden">
+            <h2>Click anywhere to create a root</h2>
+            <p>Hold a root and drag to link imports. Hold a link to remove it.</p>
+          </div>
+          <div id="map-legend" role="group" aria-label="Task status key">
+            <span class="key-item"><svg class="key-glyph" viewBox="-8 -8 16 16" aria-hidden="true"><circle class="key-sleeping" r="5.5"/></svg><span>sleeping</span></span>
+            <span class="key-item"><svg class="key-glyph" viewBox="-8 -8 16 16" aria-hidden="true"><circle class="key-awake" r="5.5"/></svg><span>awake</span></span>
+            <span class="key-item"><svg class="key-glyph" viewBox="-8 -8 16 16" aria-hidden="true"><polygon class="key-failing" points="0,-6 5.5,4.5 -5.5,4.5"/></svg><span>failing</span></span>
+            <span class="key-item"><svg class="key-glyph" viewBox="-8 -8 16 16" aria-hidden="true"><polygon class="key-learning" points="0,-6 5.2,-3 5.2,3 0,6 -5.2,3 -5.2,-3"/></svg><span>learning</span></span>
+          </div>
+        </div>
 
-    <div id="sandbox" class="hidden">
-      <iframe id="sandbox-frame" title="AIO sandbox" allow="clipboard-read; clipboard-write; fullscreen"></iframe>
-    </div>
-  </main>
+        <aside id="workspace" class="root-card hidden" aria-label="Root details" aria-hidden="true" inert>
+          <header id="ws-head">
+            <div class="ws-head-text">
+              <h2 id="ws-title" tabindex="-1"></h2>
+              <p id="ws-intent"></p>
+            </div>
+            <button id="ws-close" type="button" aria-label="Close root details">✕</button>
+          </header>
+          <div id="ws-content">
+            <details id="ws-output-wrap" class="ws-output-wrap">
+              <summary>
+                <span class="ws-label">Last output</span>
+                <span id="ws-output-meta" class="ws-sub"></span>
+              </summary>
+              <section id="ws-output" aria-label="Last output"></section>
+            </details>
+          </div>
+          <footer id="ws-footer">
+            <div id="ws-run">
+              <label id="ws-run-label" class="inspector-label" for="ws-run-input">Tip for the next run</label>
+              <textarea id="ws-run-input" rows="2" spellcheck="true" placeholder="Optional — context or direction for this run…"></textarea>
+              <div id="ws-run-foot">
+                <button id="ws-delete" class="btn tiny ghost danger" type="button" aria-disabled="true" title="Delete this root">Delete</button>
+                <span id="ws-run-status" role="status" aria-live="polite"></span>
+                <button id="ws-run-submit" class="btn tiny primary" type="button" aria-disabled="true">Run</button>
+              </div>
+            </div>
+            <div id="ws-delete-confirm" class="hidden" role="group" aria-labelledby="ws-delete-title" aria-describedby="ws-delete-body">
+              <p id="ws-delete-title">Delete this root?</p>
+              <p id="ws-delete-body">Roots that import it are affected.</p>
+              <div id="ws-delete-error" class="hidden" role="alert"></div>
+              <div id="ws-delete-actions">
+                <button id="ws-delete-cancel" class="btn tiny" type="button">Cancel</button>
+                <button id="ws-delete-confirm-yes" class="btn tiny danger" type="button">Delete</button>
+              </div>
+            </div>
+          </footer>
+        </aside>
+      </section>
 
-  <div id="activity" role="group" aria-label="Current action">
-    <span id="activity-dot" class="activity-dot" aria-hidden="true"></span>
-    <button id="activity-task" class="activity-task hidden" type="button" aria-disabled="true"></button>
-    <span id="activity-sep" class="activity-sep hidden" aria-hidden="true">·</span>
-    <span id="activity-text" class="activity-text idle">No actions running</span>
+  <div id="map-toast" class="hidden" role="status" aria-live="polite"></div>
+  <div id="toast-stack" role="group" aria-label="Task notifications"></div>
+  <div id="notification-live" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+
+  <div id="findbar" class="hidden">
+    <input id="find-input" type="text" placeholder="Find roots..." autocomplete="off"/>
+    <span id="find-count"></span>
+    <button id="find-prev" class="btn tiny" type="button" aria-label="Previous match">↑</button>
+    <button id="find-next" class="btn tiny" type="button" aria-label="Next match">↓</button>
+    <button id="find-close" class="btn tiny" type="button" aria-label="Close find">✕</button>
   </div>
 
-  <section id="composer" class="hidden">
-    <header id="composer-header">
-      <span id="composer-kind"></span>
-      <span id="composer-summary"></span>
-    </header>
-    <div id="composer-details" class="hidden"></div>
-    <div id="composer-row">
-      <textarea id="composer-input" rows="1" autocomplete="off" spellcheck="false"></textarea>
-      <div id="composer-actions">
-        <button id="composer-primary" class="btn primary" type="button">Submit</button>
+  <div id="task-form" class="hidden" role="dialog" aria-modal="false" aria-labelledby="task-form-title">
+    <p id="task-form-title">New root</p>
+    <label for="task-form-input">Intent</label>
+    <input id="task-form-input" type="text" autocomplete="off" spellcheck="false"/>
+    <div id="task-form-imports"></div>
+    <div id="task-form-error" class="hidden" role="alert"></div>
+    <div class="form-actions">
+      <button id="task-form-cancel" class="btn tiny" type="button">Cancel</button>
+      <button id="task-form-submit" class="btn tiny primary" type="button">Create</button>
+    </div>
+  </div>
+
+  <div id="link-box" class="hidden" role="dialog" aria-modal="false" aria-labelledby="link-box-title">
+    <p id="link-box-title">Link imports</p>
+    <input id="link-input" type="text" autocomplete="off" spellcheck="false"/>
+    <div id="link-suggest" role="listbox" aria-label="Roots"></div>
+    <div id="link-hint"></div>
+    <div id="link-error" class="hidden" role="alert"></div>
+    <div class="form-actions">
+      <button id="link-cancel" class="btn tiny" type="button">Cancel</button>
+    </div>
+  </div>
+
+      <div id="sandbox" class="hidden">
+        <iframe id="sandbox-frame" title="AIO sandbox" allow="clipboard-read; clipboard-write; fullscreen"></iframe>
       </div>
-    </div>
-    <div id="composer-foot">
-      <span id="composer-hint"></span>
-      <span id="composer-status"></span>
-      <button id="composer-retry" class="btn tiny hidden" type="button">Retry</button>
-    </div>
-  </section>
+    </section>
+
+    <aside id="chat-dock" aria-label="Chat dock">
+      <button id="chat-strip" class="chat-strip" type="button" aria-label="Open chat" aria-expanded="false" aria-controls="chat-panel">
+        <span id="chat-strip-dot" class="activity-dot" aria-hidden="true"></span>
+        <span class="chat-strip-label">Chat</span>
+        <span id="chat-strip-badge" class="chat-strip-badge hidden">!</span>
+        <span id="chat-strip-latest" class="chat-strip-latest"></span>
+      </button>
+      <section id="chat-panel" class="chat-panel hidden" aria-label="Chat">
+        <header id="chat-head">
+          <div id="activity" role="group" aria-label="Current action">
+            <span id="activity-dot" class="activity-dot" aria-hidden="true"></span>
+            <button id="activity-task" class="activity-task hidden" type="button" aria-disabled="true"></button>
+            <span id="activity-sep" class="activity-sep hidden" aria-hidden="true">·</span>
+            <span id="activity-text" class="activity-text idle">Nothing running</span>
+          </div>
+          <span id="chat-state" class="chat-state"></span>
+          <button id="chat-topology" class="btn tiny ghost" type="button" data-keep-pane aria-controls="chat-panel" title="Focus topology">Topology</button>
+        </header>
+        <div id="chat-body">
+          <div id="chat-list"></div>
+          <button id="chat-latest" class="hidden" type="button">↓ Latest</button>
+        </div>
+        <form id="chat-form" autocomplete="off">
+          <textarea id="chat-input" rows="1" spellcheck="true" placeholder="Steer the running work…" aria-label="Message the running work"></textarea>
+          <div id="chat-review-actions" class="hidden">
+            <button id="chat-stop" class="btn tiny" type="button" aria-disabled="false">Stop</button>
+            <button id="chat-retry" class="btn tiny" type="button" aria-disabled="false">Retry</button>
+            <button id="chat-pivot" class="btn tiny primary" type="button" aria-disabled="true">Pivot</button>
+          </div>
+          <button id="chat-approve" class="btn tiny primary hidden" type="button">Approve</button>
+          <button id="chat-send" class="btn tiny primary" type="submit" aria-disabled="true">Send</button>
+          <span id="chat-status" role="status" aria-live="polite"></span>
+        </form>
+      </section>
+    </aside>
+  </div>
+
+
 </div>
 
 <script src="vendor/d3.min.js"></script>
-<script src="vendor/dagre.min.js"></script>
 <script src="vendor/marked.min.js"></script>
 <script src="vendor/purify.min.js"></script>
-<script type="module" src="assets/js/console.js?v=4"></script>
+<script type="module" src="assets/js/console.js?v=23"></script>
 </body>
 </html>
