@@ -11,8 +11,9 @@ import numpy
 import dspy
 import mlflow
 
-from mcp import ClientSession
+from mcp import ClientSession, ClientSessionGroup
 from mcp.client.streamable_http import streamable_http_client
+from mcp.client.session_group import StreamableHttpParameters, StdioServerParameters
 
 from src.utils import require_approval, State, Metrics, Problem, Trajectory, Action, ToolCall, update_action_metrics, stream_dspy_program, Task, self_learn
 from src.log import log_internal_event, log_error
@@ -72,6 +73,7 @@ class Optimus():
             filepath=filepath,        # RCS needs it to update memory file after clean execution
             tasks={},                 # RCS full state
             qna={},                   # RCS long term memory, a.k.a examples
+            start=None,               # The start time of the current session
             root=None,                # RCS root task pin, used to build working memory
             parent=None,              # RCS parent task cursor, Frontend uses to graphically link situations to task
             current=None,             # RCS current task cursor
@@ -136,20 +138,67 @@ class Optimus():
         This is the section that retrieves and wraps MCP tools around approval gates
         """
         try:
-            async with httpx2.AsyncClient(
-                headers={
-                    "Authorization": f"Bearer {os.environ["MCP_TOKEN"]}"
-                } if os.environ.get("MCP_TOKEN") else None,
-                follow_redirects=True,
-            ) as http_client:
-                async with streamable_http_client(os.environ["MCP_GATEWAY"], http_client=http_client) as (read, write):
-                    async with ClientSession(read, write) as session:
-                        await session.initialize()
-                        tools = await session.list_tools()
+            # # # # async with httpx2.AsyncClient(
+            # # # #     headers={
+            # # # #         "Authorization": f"Bearer {os.environ["MCP_TOKEN"]}"
+            # # # #     } if os.environ.get("MCP_TOKEN") else None,
+            # # # #     follow_redirects=True,
+            # # # # ) as http_client:
+            # # # #     async with streamable_http_client(os.environ["MCP_GATEWAY"], http_client=http_client) as (read, write):
+            # # # #         async with ClientSession(read, write) as session:
+            # # # #             await session.initialize()
+            # # # #             tools = await session.list_tools()
+
+
+                    # TODO: build this servers to point to all available tools in the gateway, for example:
+                    # servers = {
+                    #     "github": {
+                    #         "type": "http",
+                    #         "url": "https://github-mcp.example.com/mcp",
+                    #         "api_key": "github-token",
+                    #     },
+                    #     "filesystem": {
+                    #         "type": "stdio",
+                    #         "command": "npx",
+                    #         "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
+                    #     },
+                    #     "database": {
+                    #         "type": "http",
+                    #         "url": "https://database-mcp.example.com/mcp",
+                    #         "api_key": "database-token",
+                    #     },
+                    # }
+                    servers = {
+                        "gateway": {
+                            # "url": "http://127.0.0.1:9090/browser",
+                            "url": os.environ["MCP_GATEWAY"],
+                            "api_key": os.environ["MCP_TOKEN"]
+                        }
+                    }
+                    async with ClientSessionGroup() as group:
+                        for name,server in servers.items():
+                            if server.get("url"):
+                                params = StreamableHttpParameters(
+                                    url=server["url"],
+                                    headers={"Authorization": f"Bearer {server["api_key"]}"},
+                                )
+                            else:
+                                params = StdioServerParameters(
+                                    command=server["command"],
+                                    args=server.get("args", []),
+                                    env=server.get("env"),
+                                )
+                            await group.connect_to_server(params)
+                        # All tools from both servers
+                        tools = group.tools
+                        log_internal_event(f"Got these tools: {group.tools}")
+                        # tools = await group.list_tools()
 
                         mcp_tools = [
-                            dspy.Tool.from_mcp_tool(session, tool)
-                            for tool in tools.tools
+                            # dspy.Tool.from_mcp_tool(session, tool)
+                            dspy.Tool.from_mcp_tool(group, tool)
+                            # # # # for tool in tools.tools
+                            for name,tool in tools.items()
                             if tool.name != "sandbox_execute_code" # hide problematic tool
                             # if tool.name == "sandbox_execute_bash" # hide problematic tool
                         ]
@@ -302,8 +351,8 @@ class Optimus():
             self.state.parent = None
             self.state.current = None
             for title,task in self.state.tasks.items():
-                if task.get("state") == "awake":
-                    task["state"] = "sleeping"
+                if task.status == "awake":
+                    task.status = "sleeping"
             log_internal_event("[OPTIMUS] Job cancelled.")
 
     # # async def self_improve(self, call: ToolCall, outcome: dict):
